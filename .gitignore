@@ -1,0 +1,8 @@
+/target
+*.mlpackage
+*.onnx
+*.pt
+*.pth
+__pycache__/
+.env
+wandb/

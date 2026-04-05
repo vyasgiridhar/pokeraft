@@ -1,0 +1,835 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PokeRaft</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&family=IBM+Plex+Mono:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+<style>
+:root {
+  --bg: #05060a;
+  --surface: #0a0c14;
+  --surface2: #0e1019;
+  --border: #161a28;
+  --text: #c8cad0;
+  --text-dim: #5a5e72;
+  --accent: #00ff88;
+  --accent-dim: #00ff8833;
+  --leader: #00ff88;
+  --follower: #4466ff;
+  --fire: #ff4422;
+  --water: #3399ff;
+  --grass: #44cc44;
+  --electric: #ffcc00;
+  --psychic: #ff44aa;
+  --ghost: #8866cc;
+  --dragon: #7744ff;
+  --fairy: #ff88cc;
+  --ice: #66ddff;
+  --fighting: #cc4422;
+  --poison: #aa44cc;
+  --ground: #ddaa44;
+  --flying: #8899ff;
+  --bug: #88aa22;
+  --rock: #aa8844;
+  --dark: #554444;
+  --steel: #99aabb;
+  --normal: #aaaaaa;
+  --scanline: rgba(0,0,0,0.08);
+}
+
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: 'IBM Plex Mono', monospace;
+  height: 100vh;
+  overflow: hidden;
+  cursor: crosshair;
+}
+
+/* CRT scanline overlay */
+body::after {
+  content: '';
+  position: fixed;
+  inset: 0;
+  background: repeating-linear-gradient(
+    0deg,
+    transparent,
+    transparent 2px,
+    var(--scanline) 2px,
+    var(--scanline) 4px
+  );
+  pointer-events: none;
+  z-index: 1000;
+}
+
+/* Screen edge vignette */
+body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  background: radial-gradient(ellipse at center, transparent 60%, rgba(0,0,0,0.7) 100%);
+  pointer-events: none;
+  z-index: 999;
+}
+
+.shell {
+  display: grid;
+  grid-template-columns: 420px 1fr;
+  grid-template-rows: 48px 1fr 200px;
+  height: 100vh;
+  gap: 1px;
+  background: var(--border);
+}
+
+/* === HEADER BAR === */
+.header {
+  grid-column: 1 / -1;
+  background: var(--surface);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--border);
+}
+
+.logo {
+  font-family: 'Press Start 2P', monospace;
+  font-size: 11px;
+  color: var(--accent);
+  letter-spacing: 2px;
+  text-shadow: 0 0 20px var(--accent-dim), 0 0 40px var(--accent-dim);
+}
+
+.logo span { color: var(--fire); text-shadow: 0 0 20px rgba(255,68,34,0.3); }
+
+.header-stats {
+  display: flex;
+  gap: 28px;
+  font-size: 11px;
+}
+
+.hstat {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hstat-label { color: var(--text-dim); font-size: 9px; text-transform: uppercase; letter-spacing: 1px; }
+.hstat-val { color: #fff; font-weight: 600; font-variant-numeric: tabular-nums; }
+.hstat-val.leader { color: var(--leader); }
+.hstat-val.term { color: var(--electric); }
+
+.conn-dot {
+  width: 6px; height: 6px; border-radius: 50%;
+  background: var(--fire);
+  animation: none;
+}
+.conn-dot.on {
+  background: var(--accent);
+  animation: pulse-dot 2s ease infinite;
+}
+@keyframes pulse-dot {
+  0%, 100% { box-shadow: 0 0 0 0 var(--accent-dim); }
+  50% { box-shadow: 0 0 0 6px transparent; }
+}
+
+/* === LEFT: BATTLE FEED === */
+.feed-panel {
+  grid-row: 2 / 4;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}
+
+.feed-header {
+  padding: 14px 16px 10px;
+  font-family: 'Press Start 2P', monospace;
+  font-size: 8px;
+  color: var(--text-dim);
+  letter-spacing: 2px;
+  text-transform: uppercase;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface2);
+}
+
+.feed {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px 0;
+  scroll-behavior: smooth;
+}
+
+.feed::-webkit-scrollbar { width: 3px; }
+.feed::-webkit-scrollbar-track { background: transparent; }
+.feed::-webkit-scrollbar-thumb { background: var(--border); }
+
+.log-line {
+  padding: 2px 16px 2px 12px;
+  font-size: 11.5px;
+  line-height: 1.7;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  border-left: 2px solid transparent;
+  animation: log-in 0.15s ease-out;
+  font-family: 'Space Mono', monospace;
+}
+
+@keyframes log-in {
+  from { opacity: 0; transform: translateX(-8px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+.log-line:hover { background: rgba(255,255,255,0.02); }
+
+.btag {
+  font-family: 'Press Start 2P', monospace;
+  font-size: 7px;
+  min-width: 28px;
+  text-align: right;
+  opacity: 0.7;
+  flex-shrink: 0;
+}
+
+.log-text { flex: 1; }
+
+.log-line.super-effective { border-left-color: var(--fire); }
+.log-line.super-effective .log-text { color: #ff8866; }
+.log-line.not-effective { border-left-color: var(--water); }
+.log-line.not-effective .log-text { color: #6699cc; }
+.log-line.no-effect { border-left-color: #333; }
+.log-line.no-effect .log-text { color: #555; }
+.log-line.fainted { border-left-color: var(--fire); }
+.log-line.fainted .log-text { color: var(--fire); font-weight: 600; }
+.log-line.winner { border-left-color: var(--accent); }
+.log-line.winner .log-text { color: var(--accent); font-weight: 700; }
+.log-line.winner .log-text::after { content: ' ★'; }
+.log-line.start { border-left-color: var(--electric); }
+.log-line.start .log-text { color: var(--electric); }
+.log-line.team { border-left-color: var(--psychic); }
+.log-line.team .log-text { color: #cc88dd; }
+
+.dmg {
+  font-size: 10px;
+  color: var(--text-dim);
+  font-weight: 400;
+}
+
+/* === RIGHT TOP: CLUSTER CANVAS === */
+.cluster-panel {
+  background: var(--bg);
+  position: relative;
+  overflow: hidden;
+}
+
+.cluster-panel canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.cluster-label {
+  position: absolute;
+  top: 14px;
+  left: 16px;
+  font-family: 'Press Start 2P', monospace;
+  font-size: 8px;
+  color: var(--text-dim);
+  letter-spacing: 2px;
+  text-transform: uppercase;
+}
+
+/* === BOTTOM RIGHT: BATTLE GRID === */
+.battles-panel {
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.battles-header {
+  padding: 10px 16px 8px;
+  font-family: 'Press Start 2P', monospace;
+  font-size: 8px;
+  color: var(--text-dim);
+  letter-spacing: 2px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface2);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.battles-grid {
+  flex: 1;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 6px;
+  padding: 8px 12px;
+  overflow-y: auto;
+}
+
+.battles-grid::-webkit-scrollbar { width: 3px; }
+.battles-grid::-webkit-scrollbar-thumb { background: var(--border); }
+
+.bcard {
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 8px 10px;
+  font-size: 10px;
+  transition: border-color 0.3s, opacity 0.3s;
+  position: relative;
+  overflow: hidden;
+}
+
+.bcard.active { border-color: #224433; }
+.bcard.active::before {
+  content: '';
+  position: absolute;
+  top: 0; left: 0; right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, var(--accent), transparent);
+  animation: card-pulse 2s ease infinite;
+}
+@keyframes card-pulse {
+  0%, 100% { opacity: 0.3; }
+  50% { opacity: 1; }
+}
+
+.bcard.done { opacity: 0.35; border-color: var(--border); }
+
+.bcard-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.bcard-id {
+  font-family: 'Press Start 2P', monospace;
+  font-size: 7px;
+}
+
+.bcard-turn {
+  font-size: 9px;
+  color: var(--text-dim);
+}
+
+.bcard-matchup {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 4px;
+  font-size: 9px;
+  color: #888;
+}
+
+.hp-row {
+  display: flex;
+  gap: 4px;
+  height: 4px;
+}
+
+.hp-track {
+  flex: 1;
+  background: #111;
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.hp-bar {
+  height: 100%;
+  border-radius: 2px;
+  transition: width 0.4s ease;
+}
+
+.hp-bar.g { background: var(--accent); }
+.hp-bar.y { background: var(--electric); }
+.hp-bar.r { background: var(--fire); }
+</style>
+</head>
+<body>
+
+<div class="shell">
+  <!-- HEADER -->
+  <div class="header">
+    <div class="logo">POKE<span>RAFT</span></div>
+    <div class="header-stats">
+      <div class="hstat">
+        <div class="conn-dot" id="conn-dot"></div>
+        <span class="hstat-val" id="h-conn">—</span>
+      </div>
+      <div class="hstat">
+        <span class="hstat-label">Role</span>
+        <span class="hstat-val leader" id="h-role">—</span>
+      </div>
+      <div class="hstat">
+        <span class="hstat-label">Term</span>
+        <span class="hstat-val term" id="h-term">0</span>
+      </div>
+      <div class="hstat">
+        <span class="hstat-label">Log</span>
+        <span class="hstat-val" id="h-log">0</span>
+      </div>
+      <div class="hstat">
+        <span class="hstat-label">Active</span>
+        <span class="hstat-val" id="h-active">0</span>
+      </div>
+      <div class="hstat">
+        <span class="hstat-label">Done</span>
+        <span class="hstat-val" id="h-done">0</span>
+      </div>
+      <div class="hstat">
+        <span class="hstat-label">Turns</span>
+        <span class="hstat-val" id="h-turns">0</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- LEFT: FEED -->
+  <div class="feed-panel">
+    <div class="feed-header">Battle Feed</div>
+    <div class="feed" id="feed"></div>
+  </div>
+
+  <!-- RIGHT TOP: CLUSTER -->
+  <div class="cluster-panel">
+    <div class="cluster-label">Raft Cluster</div>
+    <canvas id="cv"></canvas>
+  </div>
+
+  <!-- BOTTOM RIGHT: BATTLE CARDS -->
+  <div class="battles-panel">
+    <div class="battles-header">
+      <span>Active Battles</span>
+      <span id="round-label" style="color:var(--accent);font-family:'IBM Plex Mono',monospace;font-size:9px"></span>
+    </div>
+    <div class="battles-grid" id="bgrid"></div>
+  </div>
+</div>
+
+<script>
+// ── State ──
+const S = {
+  battles: {},
+  cluster: [],
+  connected: false,
+  logCount: 0,
+  particles: [],
+  heartbeats: [],   // ripple effects from leader
+  replicationPackets: [],
+};
+
+const MAX_LOG = 400;
+const BATTLE_COLORS = {};
+let colorIdx = 0;
+const PALETTE = [
+  '#ff4422','#3399ff','#44cc44','#ffcc00','#ff44aa',
+  '#8866cc','#7744ff','#ff88cc','#66ddff','#cc4422',
+  '#aa44cc','#ddaa44','#88aa22','#aa8844','#00ff88',
+];
+
+function bcolor(id) {
+  if (!BATTLE_COLORS[id]) {
+    BATTLE_COLORS[id] = PALETTE[colorIdx % PALETTE.length];
+    colorIdx++;
+  }
+  return BATTLE_COLORS[id];
+}
+
+// ── WebSocket ──
+let ws;
+function connect() {
+  const p = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${p}://${location.host}/ws`);
+  ws.onopen = () => {
+    S.connected = true;
+    document.getElementById('conn-dot').classList.add('on');
+    document.getElementById('h-conn').textContent = 'LIVE';
+  };
+  ws.onclose = () => {
+    S.connected = false;
+    document.getElementById('conn-dot').classList.remove('on');
+    document.getElementById('h-conn').textContent = 'OFF';
+    setTimeout(connect, 1500);
+  };
+  ws.onmessage = e => onMsg(JSON.parse(e.data));
+}
+
+function onMsg(m) {
+  if (m.type === 'BattleUpdate') onBattle(m);
+  else if (m.type === 'ClusterStatus') onCluster(m);
+  else if (m.type === 'Stats') onStats(m);
+}
+
+function onBattle(m) {
+  const prev = S.battles[m.battle_id];
+  S.battles[m.battle_id] = m.state;
+  const prevLen = prev ? prev.log.length : 0;
+  const newLogs = m.state.log.slice(prevLen);
+  for (const txt of newLogs) addLog(m.battle_id, txt);
+  if (newLogs.some(t => t.includes('damage'))) spawnParticles(3);
+  if (newLogs.some(t => t.includes('fainted'))) spawnParticles(8);
+  renderCards();
+}
+
+function onCluster(m) {
+  S.cluster = m.nodes || [];
+  if (S.cluster.length) {
+    const n = S.cluster[0];
+    document.getElementById('h-role').textContent = n.role;
+    document.getElementById('h-term').textContent = n.term;
+    document.getElementById('h-log').textContent = n.log_length;
+  }
+}
+
+function onStats(m) {
+  document.getElementById('h-active').textContent = m.battles_active;
+  document.getElementById('h-done').textContent = m.battles_completed;
+  document.getElementById('h-turns').textContent = m.total_turns;
+}
+
+// ── Feed ──
+function addLog(bid, txt) {
+  const feed = document.getElementById('feed');
+  const el = document.createElement('div');
+  el.className = 'log-line ' + logClass(txt);
+
+  const tag = document.createElement('span');
+  tag.className = 'btag';
+  tag.style.color = bcolor(bid);
+  tag.textContent = bid;
+
+  const body = document.createElement('span');
+  body.className = 'log-text';
+
+  // format damage numbers
+  const dmgMatch = txt.match(/\((\d+) damage\)/);
+  if (dmgMatch) {
+    const before = txt.replace(/\(\d+ damage\)/, '');
+    body.textContent = before;
+    const d = document.createElement('span');
+    d.className = 'dmg';
+    d.textContent = ` −${dmgMatch[1]}`;
+    body.appendChild(d);
+  } else {
+    body.textContent = txt;
+  }
+
+  el.appendChild(tag);
+  el.appendChild(body);
+  feed.appendChild(el);
+  S.logCount++;
+
+  while (feed.children.length > MAX_LOG) feed.removeChild(feed.firstChild);
+  feed.scrollTop = feed.scrollHeight;
+}
+
+function logClass(t) {
+  if (t.includes('super effective')) return 'super-effective';
+  if (t.includes('not very effective')) return 'not-effective';
+  if (t.includes('no effect')) return 'no-effect';
+  if (t.includes('fainted')) return 'fainted';
+  if (t.includes('wins')) return 'winner';
+  if (t.includes('Battle start')) return 'start';
+  if (t.includes('chose their team')) return 'team';
+  return '';
+}
+
+// ── Battle Cards ──
+function renderCards() {
+  const grid = document.getElementById('bgrid');
+  const entries = Object.entries(S.battles)
+    .sort(([,a],[,b]) => {
+      if (a.phase !== b.phase) return a.phase === 'AwaitingMoves' ? -1 : 1;
+      return Number(b.turn) - Number(a.turn);
+    })
+    .slice(0, 15);
+
+  grid.innerHTML = '';
+  for (const [id, b] of entries) {
+    const c = document.createElement('div');
+    const done = b.phase === 'Finished';
+    c.className = 'bcard ' + (done ? 'done' : 'active');
+
+    let p1 = '—', p2 = '—', h1 = 0, m1 = 1, h2 = 0, m2 = 1;
+    if (b.player1) {
+      const a = b.player1.team[b.player1.active];
+      h1 = a.current_hp; m1 = a.max_hp;
+      p1 = 'P' + b.player1.id;
+    }
+    if (b.player2) {
+      const a = b.player2.team[b.player2.active];
+      h2 = a.current_hp; m2 = a.max_hp;
+      p2 = 'P' + b.player2.id;
+    }
+
+    const pct1 = Math.max(0, h1/m1*100);
+    const pct2 = Math.max(0, h2/m2*100);
+
+    c.innerHTML = `
+      <div class="bcard-head">
+        <span class="bcard-id" style="color:${bcolor(Number(id))}">#${id}</span>
+        <span class="bcard-turn">T${b.turn}${done ? ' ✓' : ''}</span>
+      </div>
+      <div class="bcard-matchup"><span>${p1}</span><span>vs</span><span>${p2}</span></div>
+      <div class="hp-row">
+        <div class="hp-track"><div class="hp-bar ${hpc(pct1)}" style="width:${pct1}%"></div></div>
+        <div class="hp-track"><div class="hp-bar ${hpc(pct2)}" style="width:${pct2}%"></div></div>
+      </div>
+    `;
+    grid.appendChild(c);
+  }
+
+  const active = entries.filter(([,b]) => b.phase === 'AwaitingMoves').length;
+  document.getElementById('round-label').textContent = active > 0 ? `${active} live` : 'waiting...';
+}
+
+function hpc(p) { return p > 50 ? 'g' : p > 20 ? 'y' : 'r'; }
+
+// ── Canvas: Cluster Visualization ──
+const cv = document.getElementById('cv');
+const cx = cv.getContext('2d');
+let W, H;
+
+function resize() {
+  const r = cv.parentElement.getBoundingClientRect();
+  const dpr = devicePixelRatio;
+  cv.width = r.width * dpr;
+  cv.height = r.height * dpr;
+  W = r.width;
+  H = r.height;
+  cx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+resize();
+addEventListener('resize', resize);
+
+// Cluster topology
+const NODES = [
+  { id: 1, label: 'N1', x: 0.5, y: 0.22, role: 'Leader' },
+  { id: 2, label: 'N2', x: 0.22, y: 0.62, role: 'Follower' },
+  { id: 3, label: 'N3', x: 0.78, y: 0.62, role: 'Follower' },
+];
+
+// 30 clients arranged in orbital rings
+const CLIENTS = [];
+for (let i = 0; i < 30; i++) {
+  const nodeIdx = i % 3;
+  const node = NODES[nodeIdx];
+  const count = 10; // 10 per node
+  const localIdx = Math.floor(i / 3);
+  const angle = (localIdx / count) * Math.PI * 2 + nodeIdx * 0.3;
+  const dist = 0.09 + Math.random() * 0.04;
+  CLIENTS.push({
+    x: node.x + Math.cos(angle) * dist,
+    y: node.y + Math.sin(angle) * dist * (H/W || 0.7),
+    nodeIdx,
+    color: PALETTE[i % PALETTE.length],
+    phase: Math.random() * Math.PI * 2,
+  });
+}
+
+function spawnParticles(n) {
+  const leader = NODES.find(n => n.role === 'Leader') || NODES[0];
+  for (let i = 0; i < n; i++) {
+    S.particles.push({
+      x: leader.x * W, y: leader.y * H,
+      vx: (Math.random() - 0.5) * 4,
+      vy: (Math.random() - 0.5) * 4,
+      life: 1,
+      color: PALETTE[Math.floor(Math.random() * PALETTE.length)],
+      size: 1 + Math.random() * 2,
+    });
+  }
+}
+
+// Spawn heartbeat ripple periodically
+setInterval(() => {
+  const leader = NODES.find(n => n.role === 'Leader');
+  if (leader) {
+    S.heartbeats.push({ x: leader.x, y: leader.y, r: 0, life: 1 });
+    // Spawn replication packets
+    for (const node of NODES) {
+      if (node === leader) continue;
+      S.replicationPackets.push({
+        sx: leader.x, sy: leader.y,
+        ex: node.x, ey: node.y,
+        t: 0, speed: 0.03 + Math.random() * 0.02,
+      });
+    }
+  }
+}, 800);
+
+let frame = 0;
+
+function draw() {
+  cx.clearRect(0, 0, W, H);
+  frame++;
+
+  // Update roles from state
+  if (S.cluster.length) {
+    NODES[0].role = S.cluster[0].role;
+  }
+
+  const leader = NODES.find(n => n.role === 'Leader') || NODES[0];
+
+  // ── Heartbeat ripples ──
+  for (let i = S.heartbeats.length - 1; i >= 0; i--) {
+    const h = S.heartbeats[i];
+    h.r += 1.5;
+    h.life -= 0.015;
+    if (h.life <= 0) { S.heartbeats.splice(i, 1); continue; }
+    cx.beginPath();
+    cx.arc(h.x * W, h.y * H, h.r, 0, Math.PI * 2);
+    cx.strokeStyle = `rgba(0, 255, 136, ${h.life * 0.15})`;
+    cx.lineWidth = 1;
+    cx.stroke();
+  }
+
+  // ── Inter-node connections ──
+  for (const node of NODES) {
+    if (node === leader) continue;
+    const x1 = leader.x * W, y1 = leader.y * H;
+    const x2 = node.x * W, y2 = node.y * H;
+
+    cx.beginPath();
+    cx.moveTo(x1, y1);
+    cx.lineTo(x2, y2);
+    cx.strokeStyle = 'rgba(68, 102, 255, 0.12)';
+    cx.lineWidth = 1;
+    cx.stroke();
+
+    // dashed overlay
+    cx.save();
+    cx.setLineDash([4, 8]);
+    cx.lineDashOffset = -frame * 0.5;
+    cx.beginPath();
+    cx.moveTo(x1, y1);
+    cx.lineTo(x2, y2);
+    cx.strokeStyle = 'rgba(68, 102, 255, 0.25)';
+    cx.lineWidth = 1;
+    cx.stroke();
+    cx.restore();
+  }
+
+  // ── Replication packets ──
+  for (let i = S.replicationPackets.length - 1; i >= 0; i--) {
+    const p = S.replicationPackets[i];
+    p.t += p.speed;
+    if (p.t >= 1) { S.replicationPackets.splice(i, 1); continue; }
+    const px = (p.sx + (p.ex - p.sx) * p.t) * W;
+    const py = (p.sy + (p.ey - p.sy) * p.t) * H;
+    cx.beginPath();
+    cx.arc(px, py, 3, 0, Math.PI * 2);
+    cx.fillStyle = `rgba(68, 102, 255, ${1 - p.t})`;
+    cx.fill();
+    // trailing glow
+    cx.beginPath();
+    cx.arc(px, py, 6, 0, Math.PI * 2);
+    cx.fillStyle = `rgba(68, 102, 255, ${(1 - p.t) * 0.2})`;
+    cx.fill();
+  }
+
+  // ── Client → Node lines ──
+  for (const c of CLIENTS) {
+    const node = NODES[c.nodeIdx];
+    cx.beginPath();
+    cx.moveTo(c.x * W, c.y * H);
+    cx.lineTo(node.x * W, node.y * H);
+    cx.strokeStyle = 'rgba(255,255,255,0.025)';
+    cx.lineWidth = 0.5;
+    cx.stroke();
+  }
+
+  // ── Clients (small dots, gentle orbit) ──
+  const t = frame * 0.008;
+  for (const c of CLIENTS) {
+    const wobbleX = Math.sin(t + c.phase) * 0.003;
+    const wobbleY = Math.cos(t + c.phase * 1.3) * 0.003;
+    const px = (c.x + wobbleX) * W;
+    const py = (c.y + wobbleY) * H;
+
+    cx.beginPath();
+    cx.arc(px, py, 2.5, 0, Math.PI * 2);
+    cx.fillStyle = c.color + '55';
+    cx.fill();
+    cx.beginPath();
+    cx.arc(px, py, 1, 0, Math.PI * 2);
+    cx.fillStyle = c.color + 'cc';
+    cx.fill();
+  }
+
+  // ── Nodes ──
+  for (const node of NODES) {
+    const x = node.x * W, y = node.y * H;
+    const isLeader = node === leader;
+    const r = isLeader ? 30 : 24;
+    const color = isLeader ? '#00ff88' : '#4466ff';
+
+    // outer glow
+    if (isLeader) {
+      const g = cx.createRadialGradient(x, y, r * 0.5, x, y, r * 3);
+      g.addColorStop(0, 'rgba(0, 255, 136, 0.08)');
+      g.addColorStop(1, 'transparent');
+      cx.beginPath();
+      cx.arc(x, y, r * 3, 0, Math.PI * 2);
+      cx.fillStyle = g;
+      cx.fill();
+    }
+
+    // ring
+    cx.beginPath();
+    cx.arc(x, y, r, 0, Math.PI * 2);
+    cx.fillStyle = isLeader ? 'rgba(0, 255, 136, 0.06)' : 'rgba(68, 102, 255, 0.04)';
+    cx.fill();
+    cx.strokeStyle = color;
+    cx.lineWidth = isLeader ? 2.5 : 1.5;
+    cx.stroke();
+
+    // inner dot
+    cx.beginPath();
+    cx.arc(x, y, 4, 0, Math.PI * 2);
+    cx.fillStyle = color;
+    cx.fill();
+
+    // label
+    cx.font = "600 11px 'IBM Plex Mono'";
+    cx.textAlign = 'center';
+    cx.fillStyle = color;
+    cx.fillText(node.label, x, y - 12);
+
+    cx.font = "400 9px 'IBM Plex Mono'";
+    cx.fillStyle = isLeader ? 'rgba(0,255,136,0.6)' : 'rgba(68,102,255,0.5)';
+    cx.fillText(node.role.toUpperCase(), x, y + 18);
+  }
+
+  // ── Particles (damage/faint effects) ──
+  for (let i = S.particles.length - 1; i >= 0; i--) {
+    const p = S.particles[i];
+    p.x += p.vx;
+    p.y += p.vy;
+    p.vx *= 0.97;
+    p.vy *= 0.97;
+    p.life -= 0.018;
+    if (p.life <= 0) { S.particles.splice(i, 1); continue; }
+    cx.beginPath();
+    cx.arc(p.x, p.y, p.size * p.life, 0, Math.PI * 2);
+    const alpha = Math.floor(p.life * 200).toString(16).padStart(2, '0');
+    cx.fillStyle = p.color + alpha;
+    cx.fill();
+  }
+
+  requestAnimationFrame(draw);
+}
+
+requestAnimationFrame(draw);
+connect();
+</script>
+</body>
+</html>

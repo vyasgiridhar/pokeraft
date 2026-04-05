@@ -1,0 +1,11 @@
+[package]
+name = "bot"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+battle-engine = { path = "../battle-engine" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+rand.workspace = true
