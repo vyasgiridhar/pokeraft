@@ -1,49 +1,103 @@
-use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+//! Adapter layer: wraps pokemon-showdown-rs Battle with a simpler API
+//! for the Raft state machine, bot agents, and inference server.
+
+use pokemon_showdown::battle::TeamFormat;
+use pokemon_showdown::dex::Dex;
+use pokemon_showdown::team_generator;
+use pokemon_showdown::{Battle, BattleOptions, PlayerOptions, PRNGSeed, PRNG, ID};
 use serde::{Deserialize, Serialize};
 
-use crate::damage::{accuracy_check, calculate_damage};
-use crate::data::Pokedex;
-use crate::types::effectiveness;
-
 pub type PlayerId = u64;
-pub type PokemonSlot = usize;
 
-const LEVEL: u16 = 50;
+// === Actions (serialized into Raft log) ===
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum BattleAction {
     Attack { move_index: usize },
-    Switch { slot: PokemonSlot },
+    Switch { slot: usize },
+    Tera { move_index: usize },
+    Default,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum GameAction {
-    CreateBattle { battle_id: u64, player1: PlayerId, player2: PlayerId },
-    SelectTeam { battle_id: u64, player: PlayerId, team: Vec<u32> },
-    SubmitMove { battle_id: u64, player: PlayerId, action: BattleAction },
+    CreateBattle {
+        battle_id: u64,
+        player1: PlayerId,
+        player2: PlayerId,
+        seed: u64,
+    },
+    SubmitMove {
+        battle_id: u64,
+        player: PlayerId,
+        action: BattleAction,
+    },
+}
+
+// === Serializable state (sent to UI + inference server) ===
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BattlePhase {
+    Starting,
+    AwaitingMoves,
+    Finished,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoveSlotInfo {
+    pub id: String,
+    pub name: String,
+    pub pp: u8,
+    pub maxpp: u8,
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Boosts {
+    pub atk: i8,
+    pub def: i8,
+    pub spa: i8,
+    pub spd: i8,
+    pub spe: i8,
+    pub accuracy: i8,
+    pub evasion: i8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BattlePokemon {
-    pub pokemon_id: u32,
-    pub current_hp: u16,
-    pub max_hp: u16,
+    pub species: String,
+    pub name: String,
+    pub level: u8,
+    pub current_hp: i32,
+    pub max_hp: i32,
     pub is_fainted: bool,
+    pub ability: String,
+    pub item: String,
+    pub status: String,
+    pub types: Vec<String>,
+    pub boosts: Boosts,
+    pub moves: Vec<MoveSlotInfo>,
+    pub base_stats: BaseStats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BaseStats {
+    pub hp: i32,
+    pub atk: i32,
+    pub def: i32,
+    pub spa: i32,
+    pub spd: i32,
+    pub spe: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerState {
     pub id: PlayerId,
+    pub name: String,
     pub team: Vec<BattlePokemon>,
-    pub active: PokemonSlot,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BattlePhase {
-    TeamSelect,
-    AwaitingMoves,
-    Finished,
+    pub active: usize,
+    pub pokemon_left: usize,
+    pub side_conditions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,352 +109,383 @@ pub struct BattleState {
     pub turn: u32,
     pub log: Vec<String>,
     pub winner: Option<PlayerId>,
-    pending_p1: Option<BattleAction>,
-    pending_p2: Option<BattleAction>,
+    pub weather: String,
+    pub terrain: String,
 }
 
-impl BattleState {
-    pub fn new(id: u64) -> Self {
+// === The adapter: owns a Showdown Battle ===
+
+pub struct ShowdownBattle {
+    inner: Battle,
+    pub id: u64,
+    pub p1_id: PlayerId,
+    pub p2_id: PlayerId,
+    pending_p1: Option<String>,
+    pending_p2: Option<String>,
+    log_cursor: usize,
+}
+
+// Safety: ShowdownBattle is only accessed through Arc<Mutex<GameStateMachine>>,
+// guaranteeing single-threaded access. The Rc<RefCell<>> inside Battle is never
+// shared across threads.
+unsafe impl Send for ShowdownBattle {}
+unsafe impl Sync for ShowdownBattle {}
+
+impl ShowdownBattle {
+    pub fn new(id: u64, p1_id: PlayerId, p2_id: PlayerId, seed: u64) -> Self {
+        let dex = Dex::global();
+        let mut prng = PRNG::new(Some(PRNGSeed::Gen5([0, 0, 0, seed as u32])));
+        let (team1, team2) = team_generator::generate_random_teams(&mut prng, &dex);
+
+        let mut battle = Battle::new(BattleOptions {
+            format_id: ID::new("gen9randombattle"),
+            seed: Some(PRNGSeed::Gen5([0, 0, 0, seed as u32])),
+            p1: Some(PlayerOptions {
+                name: format!("P{}", p1_id),
+                team: TeamFormat::Sets(team1),
+                avatar: None,
+                rating: None,
+                seed: None,
+            }),
+            p2: Some(PlayerOptions {
+                name: format!("P{}", p2_id),
+                team: TeamFormat::Sets(team2),
+                avatar: None,
+                rating: None,
+                seed: None,
+            }),
+            ..Default::default()
+        });
+
+        // Start the battle (processes team preview, sends out leads)
+        battle.make_choices(&["default", "default"]);
+
         Self {
+            inner: battle,
             id,
-            player1: None,
-            player2: None,
-            phase: BattlePhase::TeamSelect,
-            turn: 0,
-            log: Vec::new(),
-            winner: None,
+            p1_id,
+            p2_id,
             pending_p1: None,
             pending_p2: None,
+            log_cursor: 0,
         }
     }
 
-    pub fn apply(&mut self, action: GameAction, pokedex: &Pokedex, rng_seed: u64) {
-        match action {
-            GameAction::CreateBattle { .. } => {
-                // handled at the GameStateMachine level, not here
-            }
-            GameAction::SelectTeam { player, team, .. } => {
-                self.apply_team_select(player, team, pokedex);
-            }
-            GameAction::SubmitMove { player, action, .. } => {
-                self.apply_move(player, action, pokedex, rng_seed);
-            }
-        }
-    }
+    pub fn submit_move(&mut self, player: PlayerId, action: BattleAction) {
+        let choice = action_to_choice(&action);
 
-    fn apply_team_select(&mut self, player: PlayerId, team_ids: Vec<u32>, pokedex: &Pokedex) {
-        if self.phase != BattlePhase::TeamSelect {
-            return;
+        if player == self.p1_id {
+            self.pending_p1 = Some(choice);
+        } else if player == self.p2_id {
+            self.pending_p2 = Some(choice);
         }
 
-        let team: Vec<BattlePokemon> = team_ids
-            .iter()
-            .filter_map(|&id| {
-                let poke = pokedex.find_pokemon_by_id(id)?;
-                let hp = poke.stats.actual_hp(LEVEL);
-                Some(BattlePokemon {
-                    pokemon_id: id,
-                    current_hp: hp,
-                    max_hp: hp,
-                    is_fainted: false,
-                })
-            })
-            .collect();
-
-        if team.is_empty() {
-            return;
-        }
-
-        let first_name = pokedex
-            .find_pokemon_by_id(team[0].pokemon_id)
-            .map(|p| p.name.as_str())
-            .unwrap_or("???");
-
-        let state = PlayerState {
-            id: player,
-            team,
-            active: 0,
-        };
-
-        if self.player1.is_none() {
-            self.log.push(format!("Player {} chose their team! {} is up first.", player, first_name));
-            self.player1 = Some(state);
-        } else if self.player2.is_none() {
-            self.log.push(format!("Player {} chose their team! {} is up first.", player, first_name));
-            self.player2 = Some(state);
-        } else {
-            return; // both already set
-        }
-
-        if self.player1.is_some() && self.player2.is_some() {
-            self.phase = BattlePhase::AwaitingMoves;
-            self.log.push("Battle start!".into());
-        }
-    }
-
-    fn apply_move(
-        &mut self,
-        player: PlayerId,
-        action: BattleAction,
-        pokedex: &Pokedex,
-        rng_seed: u64,
-    ) {
-        if self.phase != BattlePhase::AwaitingMoves {
-            return;
-        }
-
-        let is_p1 = self.player1.as_ref().map(|p| p.id) == Some(player);
-        let is_p2 = self.player2.as_ref().map(|p| p.id) == Some(player);
-
-        if is_p1 && self.pending_p1.is_none() {
-            self.pending_p1 = Some(action);
-        } else if is_p2 && self.pending_p2.is_none() {
-            self.pending_p2 = Some(action);
-        } else {
-            return; // unknown player or already submitted
-        }
-
+        // When both are ready, execute the turn
         if self.pending_p1.is_some() && self.pending_p2.is_some() {
-            self.resolve_turn(pokedex, rng_seed);
-        }
-    }
+            let p1_choice = self.pending_p1.take().unwrap();
+            let p2_choice = self.pending_p2.take().unwrap();
+            self.inner.make_choices(&[&p1_choice, &p2_choice]);
 
-    fn resolve_turn(&mut self, pokedex: &Pokedex, rng_seed: u64) {
-        let mut rng = StdRng::seed_from_u64(rng_seed);
-
-        let p1_action = self.pending_p1.take().unwrap();
-        let p2_action = self.pending_p2.take().unwrap();
-
-        self.turn += 1;
-
-        // Determine move order: priority first, then speed, then rng tiebreak
-        let p1_priority = move_priority(&p1_action, self.player1.as_ref().unwrap(), pokedex);
-        let p2_priority = move_priority(&p2_action, self.player2.as_ref().unwrap(), pokedex);
-
-        let p1_speed = active_speed(self.player1.as_ref().unwrap(), pokedex);
-        let p2_speed = active_speed(self.player2.as_ref().unwrap(), pokedex);
-
-        let p1_goes_first = if p1_priority != p2_priority {
-            p1_priority > p2_priority
-        } else if p1_speed != p2_speed {
-            p1_speed > p2_speed
-        } else {
-            rng.r#gen::<bool>()
-        };
-
-        let (first, second) = if p1_goes_first {
-            (TurnSide::P1, TurnSide::P2)
-        } else {
-            (TurnSide::P2, TurnSide::P1)
-        };
-
-        let first_action = if p1_goes_first { &p1_action } else { &p2_action };
-        let second_action = if p1_goes_first { &p2_action } else { &p1_action };
-
-        // Execute first move
-        self.execute_action(first, first_action.clone(), pokedex, &mut rng);
-
-        // Execute second move only if that side's active Pokemon hasn't fainted
-        if !self.active_fainted(second) {
-            self.execute_action(second, second_action.clone(), pokedex, &mut rng);
-        }
-
-        // Auto-switch fainted Pokemon
-        self.auto_switch_fainted(TurnSide::P1, pokedex);
-        self.auto_switch_fainted(TurnSide::P2, pokedex);
-
-        // Check win condition
-        if self.is_team_wiped(TurnSide::P1) {
-            let winner_id = self.player2.as_ref().unwrap().id;
-            self.winner = Some(winner_id);
-            self.phase = BattlePhase::Finished;
-            self.log.push(format!("Player {} wins!", winner_id));
-        } else if self.is_team_wiped(TurnSide::P2) {
-            let winner_id = self.player1.as_ref().unwrap().id;
-            self.winner = Some(winner_id);
-            self.phase = BattlePhase::Finished;
-            self.log.push(format!("Player {} wins!", winner_id));
-        }
-    }
-
-    fn execute_action(
-        &mut self,
-        side: TurnSide,
-        action: BattleAction,
-        pokedex: &Pokedex,
-        rng: &mut StdRng,
-    ) {
-        match action {
-            BattleAction::Switch { slot } => {
-                let player = self.get_player_mut(side);
-                if slot < player.team.len() && !player.team[slot].is_fainted {
-                    player.active = slot;
-                    let name = pokedex
-                        .find_pokemon_by_id(player.team[slot].pokemon_id)
-                        .map(|p| p.name.as_str())
-                        .unwrap_or("???");
-                    let pid = player.id;
-                    self.log.push(format!("Player {} sent out {}!", pid, name));
-                }
-            }
-            BattleAction::Attack { move_index } => {
-                // Gather phase: read everything we need into locals
-                let (atk_id, _atk_pid, def_id) = {
-                    let attacker = self.get_player(side);
-                    let defender = self.get_player(side.other());
-                    let atk_mon = &attacker.team[attacker.active];
-                    let def_mon = &defender.team[defender.active];
-                    (atk_mon.pokemon_id, attacker.id, def_mon.pokemon_id)
-                };
-
-                let atk_template = match pokedex.find_pokemon_by_id(atk_id) {
-                    Some(p) => p,
-                    None => return,
-                };
-                let def_template = match pokedex.find_pokemon_by_id(def_id) {
-                    Some(p) => p,
-                    None => return,
-                };
-
-                let move_name = match atk_template.moves.get(move_index) {
-                    Some(n) => n.clone(),
-                    None => return,
-                };
-                let mv = match pokedex.find_move(&move_name) {
-                    Some(m) => m,
-                    None => return,
-                };
-
-                let atk_name = &atk_template.name;
-                let def_name = &def_template.name;
-
-                // Accuracy check
-                let acc_roll: f64 = rng.r#gen();
-                if !accuracy_check(mv, acc_roll) {
-                    self.log.push(format!("{} used {}! But it missed!", atk_name, move_name));
-                    return;
-                }
-
-                // Damage calc
-                let dmg_roll: f64 = rng.gen_range(0.85..=1.0);
-                let damage = calculate_damage(
-                    atk_template,
-                    def_template,
-                    mv,
-                    &pokedex.type_chart,
-                    dmg_roll,
-                    LEVEL,
-                );
-
-                // Type effectiveness for log message
-                let type_eff = effectiveness(&pokedex.type_chart, mv.move_type, &def_template.types);
-                let eff_msg = if type_eff == 0.0 {
-                    " It had no effect."
-                } else if type_eff < 1.0 {
-                    " It's not very effective..."
-                } else if type_eff > 1.0 {
-                    " It's super effective!"
-                } else {
-                    ""
-                };
-
-                self.log.push(format!(
-                    "{} used {}!{} ({} damage)",
-                    atk_name, move_name, eff_msg, damage
-                ));
-
-                // Apply phase: mutate defender HP
-                let defender = self.get_player_mut(side.other());
-                let def_mon = &mut defender.team[defender.active];
-                def_mon.current_hp = def_mon.current_hp.saturating_sub(damage);
-                if def_mon.current_hp == 0 {
-                    def_mon.is_fainted = true;
-                    let fainted_name = def_name.to_string();
-                    self.log.push(format!("{} fainted!", fainted_name));
-                }
+            // Handle forced switches after faints — auto-choose
+            while !self.inner.ended && self.needs_forced_switch() {
+                self.inner.make_choices(&["default", "default"]);
             }
         }
     }
 
-    fn auto_switch_fainted(&mut self, side: TurnSide, pokedex: &Pokedex) {
-        let player = self.get_player(side);
-        if !player.team[player.active].is_fainted {
-            return;
+    fn needs_forced_switch(&self) -> bool {
+        // If the battle is waiting for a switch choice (fainted pokemon),
+        // we auto-choose. Check if any active slot is empty.
+        for side in &self.inner.sides {
+            for active in &side.active {
+                if active.is_none() && side.pokemon_left > 0 {
+                    return true;
+                }
+            }
         }
+        false
+    }
 
-        let next = player.team.iter().position(|p| !p.is_fainted);
-        if let Some(slot) = next {
-            let name = pokedex
-                .find_pokemon_by_id(player.team[slot].pokemon_id)
-                .map(|p| p.name.as_str())
-                .unwrap_or("???")
-                .to_string();
-            let pid = player.id;
-            let player = self.get_player_mut(side);
-            player.active = slot;
-            self.log.push(format!("Player {} sent out {}!", pid, name));
+    pub fn is_ended(&self) -> bool {
+        self.inner.ended
+    }
+
+    pub fn is_awaiting_moves(&self) -> bool {
+        !self.inner.ended && self.pending_p1.is_none() && self.pending_p2.is_none()
+    }
+
+    pub fn extract_state(&self) -> BattleState {
+        let phase = if self.inner.ended {
+            BattlePhase::Finished
+        } else {
+            BattlePhase::AwaitingMoves
+        };
+
+        let winner = self.inner.winner.as_ref().map(|w| {
+            if w == "p1" { self.p1_id } else { self.p2_id }
+        });
+
+        BattleState {
+            id: self.id,
+            player1: Some(extract_player(&self.inner, 0, self.p1_id)),
+            player2: Some(extract_player(&self.inner, 1, self.p2_id)),
+            phase,
+            turn: self.inner.turn as u32,
+            log: parse_showdown_log(&self.inner.log),
+            winner,
+            weather: self.inner.field.weather.as_str().to_string(),
+            terrain: self.inner.field.terrain.as_str().to_string(),
         }
     }
 
-    fn active_fainted(&self, side: TurnSide) -> bool {
-        let player = self.get_player(side);
-        player.team[player.active].is_fainted
-    }
-
-    fn is_team_wiped(&self, side: TurnSide) -> bool {
-        let player = self.get_player(side);
-        player.team.iter().all(|p| p.is_fainted)
-    }
-
-    fn get_player(&self, side: TurnSide) -> &PlayerState {
-        match side {
-            TurnSide::P1 => self.player1.as_ref().unwrap(),
-            TurnSide::P2 => self.player2.as_ref().unwrap(),
-        }
-    }
-
-    fn get_player_mut(&mut self, side: TurnSide) -> &mut PlayerState {
-        match side {
-            TurnSide::P1 => self.player1.as_mut().unwrap(),
-            TurnSide::P2 => self.player2.as_mut().unwrap(),
-        }
+    /// Get only new log entries since last call
+    pub fn drain_new_logs(&mut self) -> Vec<String> {
+        let new = self.inner.log[self.log_cursor..].to_vec();
+        self.log_cursor = self.inner.log.len();
+        new
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum TurnSide {
-    P1,
-    P2,
-}
-
-impl TurnSide {
-    fn other(self) -> Self {
-        match self {
-            TurnSide::P1 => TurnSide::P2,
-            TurnSide::P2 => TurnSide::P1,
-        }
-    }
-}
-
-fn move_priority(action: &BattleAction, player: &PlayerState, pokedex: &Pokedex) -> i8 {
+fn action_to_choice(action: &BattleAction) -> String {
     match action {
-        BattleAction::Switch { .. } => 6, // switching always goes first
-        BattleAction::Attack { move_index } => {
-            let mon = &player.team[player.active];
-            pokedex
-                .find_pokemon_by_id(mon.pokemon_id)
-                .and_then(|poke| poke.moves.get(*move_index))
-                .and_then(|name| pokedex.find_move(name))
-                .map(|mv| mv.priority)
-                .unwrap_or(0)
-        }
+        BattleAction::Attack { move_index } => format!("move {}", move_index + 1),
+        BattleAction::Switch { slot } => format!("switch {}", slot + 1),
+        BattleAction::Tera { move_index } => format!("move {} terastallize", move_index + 1),
+        BattleAction::Default => "default".to_string(),
     }
 }
 
-fn active_speed(player: &PlayerState, pokedex: &Pokedex) -> u16 {
-    let mon = &player.team[player.active];
-    pokedex
-        .find_pokemon_by_id(mon.pokemon_id)
-        .map(|p| p.stats.speed)
-        .unwrap_or(0)
+fn extract_player(battle: &Battle, side_idx: usize, player_id: PlayerId) -> PlayerState {
+    let side = &battle.sides[side_idx];
+
+    let team: Vec<BattlePokemon> = side
+        .pokemon
+        .iter()
+        .map(|p| {
+            let moves: Vec<MoveSlotInfo> = p
+                .move_slots
+                .iter()
+                .map(|m| MoveSlotInfo {
+                    id: m.id.as_str().to_string(),
+                    name: m.id.as_str().to_string(),
+                    pp: m.pp,
+                    maxpp: m.maxpp,
+                    disabled: false,
+                })
+                .collect();
+
+            BattlePokemon {
+                species: p.species_id.as_str().to_string(),
+                name: p.name.clone(),
+                level: p.level,
+                current_hp: p.hp,
+                max_hp: p.maxhp,
+                is_fainted: p.fainted,
+                ability: p.ability.as_str().to_string(),
+                item: p.item.as_str().to_string(),
+                status: p.status.as_str().to_string(),
+                types: p.types.clone(),
+                boosts: Boosts {
+                    atk: p.boosts.atk,
+                    def: p.boosts.def,
+                    spa: p.boosts.spa,
+                    spd: p.boosts.spd,
+                    spe: p.boosts.spe,
+                    accuracy: p.boosts.accuracy,
+                    evasion: p.boosts.evasion,
+                },
+                moves,
+                base_stats: BaseStats {
+                    hp: p.stored_stats.hp,
+                    atk: p.stored_stats.atk,
+                    def: p.stored_stats.def,
+                    spa: p.stored_stats.spa,
+                    spd: p.stored_stats.spd,
+                    spe: p.stored_stats.spe,
+                },
+            }
+        })
+        .collect();
+
+    let active_idx = side.active.first().copied().flatten().unwrap_or(0);
+
+    let side_conds: Vec<String> = side
+        .side_conditions
+        .keys()
+        .map(|k| k.as_str().to_string())
+        .collect();
+
+    PlayerState {
+        id: player_id,
+        name: format!("P{}", player_id),
+        team,
+        active: active_idx,
+        pokemon_left: side.pokemon_left,
+        side_conditions: side_conds,
+    }
+}
+
+/// Convert Showdown protocol lines into human-readable battle log.
+fn parse_showdown_log(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw {
+        if line.is_empty() || line == "|" {
+            continue;
+        }
+        let parts: Vec<&str> = line.splitn(5, '|').collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        // parts[0] is empty (line starts with |), parts[1] is the command
+        let cmd = if parts.len() > 1 { parts[1] } else { continue };
+
+        match cmd {
+            "move" => {
+                // |move|p1a: Pikachu|Thunderbolt|p2a: Squirtle
+                if parts.len() >= 4 {
+                    let user = strip_side(parts[2]);
+                    let move_name = parts[3];
+                    out.push(format!("{} used {}!", user, move_name));
+                }
+            }
+            "-supereffective" => {
+                if parts.len() >= 3 {
+                    let target = strip_side(parts[2]);
+                    if let Some(last) = out.last_mut() {
+                        *last = format!("{} It's super effective!", last);
+                    }
+                }
+            }
+            "-resisted" => {
+                if let Some(last) = out.last_mut() {
+                    *last = format!("{} It's not very effective...", last);
+                }
+            }
+            "-immune" => {
+                if let Some(last) = out.last_mut() {
+                    *last = format!("{} It had no effect.", last);
+                }
+            }
+            "-damage" => {
+                // |-damage|p2a: Squirtle|75/100
+                if parts.len() >= 4 {
+                    let target = strip_side(parts[2]);
+                    let hp_str = parts[3].split('|').next().unwrap_or(parts[3]);
+                    // Parse "75/100" or "0 fnt"
+                    if hp_str.contains("fnt") {
+                        // Faint is handled by |faint|
+                    } else if let Some((cur, max)) = hp_str.trim().split_once('/') {
+                        let cur: i32 = cur.trim().parse().unwrap_or(0);
+                        let max: i32 = max.trim().split(' ').next().unwrap_or("1").parse().unwrap_or(1);
+                        let prev_hp = max; // approximate
+                        let dmg = prev_hp.saturating_sub(cur);
+                        if let Some(last) = out.last_mut() {
+                            *last = format!("{} ({} damage)", last, dmg);
+                        }
+                    }
+                }
+            }
+            "-heal" => {
+                if parts.len() >= 3 {
+                    let target = strip_side(parts[2]);
+                    out.push(format!("{} recovered HP!", target));
+                }
+            }
+            "faint" => {
+                if parts.len() >= 3 {
+                    let mon = strip_side(parts[2]);
+                    out.push(format!("{} fainted!", mon));
+                }
+            }
+            "switch" | "drag" => {
+                // |switch|p1a: Charizard|Charizard, M|100/100
+                if parts.len() >= 4 {
+                    let side_name = parts[2].split(':').next().unwrap_or("");
+                    let player = if side_name.starts_with("p1") { "Player 1" } else { "Player 2" };
+                    let species = parts[3].split(',').next().unwrap_or(parts[3]);
+                    out.push(format!("{} sent out {}!", player, species));
+                }
+            }
+            "turn" => {
+                // Ignore — turn info is in BattleState.turn
+            }
+            "win" => {
+                if parts.len() >= 3 {
+                    out.push(format!("{} wins!", parts[2]));
+                }
+            }
+            "-miss" => {
+                if let Some(last) = out.last_mut() {
+                    *last = format!("{} But it missed!", last);
+                }
+            }
+            "-crit" => {
+                if let Some(last) = out.last_mut() {
+                    *last = format!("{} A critical hit!", last);
+                }
+            }
+            "-status" => {
+                if parts.len() >= 4 {
+                    let mon = strip_side(parts[2]);
+                    let status = parts[3].trim();
+                    let status_name = match status {
+                        "brn" => "burned",
+                        "par" => "paralyzed",
+                        "slp" => "fell asleep",
+                        "psn" => "poisoned",
+                        "tox" => "badly poisoned",
+                        "frz" => "frozen",
+                        _ => status,
+                    };
+                    out.push(format!("{} was {}!", mon, status_name));
+                }
+            }
+            "-weather" => {
+                if parts.len() >= 3 {
+                    let weather = parts[2].trim();
+                    if weather != "none" {
+                        out.push(format!("The weather became {}!", weather));
+                    }
+                }
+            }
+            "-boost" => {
+                if parts.len() >= 5 {
+                    let mon = strip_side(parts[2]);
+                    let stat = parts[3].trim();
+                    let amount = parts[4].trim();
+                    out.push(format!("{}'s {} rose by {}!", mon, stat, amount));
+                }
+            }
+            "-unboost" => {
+                if parts.len() >= 5 {
+                    let mon = strip_side(parts[2]);
+                    let stat = parts[3].trim();
+                    let amount = parts[4].trim();
+                    out.push(format!("{}'s {} fell by {}!", mon, stat, amount));
+                }
+            }
+            "-activate" | "-start" | "-end" | "-sidestart" | "-sideend" => {
+                // Skip verbose effect messages for now
+            }
+            "t:" | "upkeep" | "" | "player" | "teamsize" | "gametype"
+            | "gen" | "tier" | "rule" | "clearpoke" | "poke" | "teampreview"
+            | "start" | "-clearallboost" | "-clearboost" | "c" | "j" | "l"
+            | "raw" | "debug" | "-hint" | "-message" | "-fieldstart" | "-fieldend" => {
+                // Skip meta/protocol lines
+            }
+            _ => {
+                // Unknown protocol line — skip silently
+            }
+        }
+    }
+    out
+}
+
+fn strip_side(s: &str) -> &str {
+    // "p1a: Pikachu" → "Pikachu", "p2a" → "p2a" (fallback)
+    if let Some((_side, name)) = s.split_once(": ") {
+        name.trim()
+    } else {
+        s.trim()
+    }
 }

@@ -18,3 +18,4 @@ tokio = { version = "1", features = ["full"] }
 rand = "0.8"
 tracing = "0.1"
 tracing-subscriber = "0.3"
+pokemon-showdown = { path = "../pokemon-showdown-rs" }
