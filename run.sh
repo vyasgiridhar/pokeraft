@@ -19,16 +19,40 @@ DIM='\033[2m'
 NC='\033[0m'
 
 PIDS=()
-cleanup() {
-    echo
-    echo "Shutting down..."
+
+# Aggressively kill any PokeRaft processes — both the ones this script spawned
+# (tracked in PIDS) and any orphans from previous runs (matched by command
+# line via pkill -f). We pipe node stdout through sed, which puts each node
+# in a subshell; when this script dies, SIGTERM only reaches the sed process
+# and the Rust binary can survive. pkill -f catches those stragglers by
+# matching the full argv.
+kill_everything() {
     for pid in "${PIDS[@]}"; do
         kill "$pid" 2>/dev/null || true
     done
+    # Match by the exact binary path so we don't accidentally kill unrelated
+    # `node` processes (like nodejs) running on the machine.
+    pkill -f "target/debug/node --id" 2>/dev/null || true
+    pkill -f "python inference_server.py" 2>/dev/null || true
+    # Give them a moment to unbind their ports before we return.
+    sleep 0.3
+}
+
+cleanup() {
+    echo
+    echo "Shutting down..."
+    kill_everything
     wait 2>/dev/null || true
     echo "Done."
 }
 trap cleanup EXIT INT TERM
+
+# Kill any survivors from a previous run BEFORE building, so the new binary
+# gets a clean port space (8001-8003 for HTTP, 9001-9003 for raft, 8020 for
+# the inference server). Without this, a restart fails with AddrInUse and
+# you're left hunting PIDs by hand.
+echo -e "${CYAN}=== Cleaning up any stale processes ===${NC}"
+kill_everything
 
 # Build once up-front so all three nodes come up together.
 echo -e "${CYAN}=== Building ===${NC}"
