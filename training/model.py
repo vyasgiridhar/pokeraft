@@ -11,10 +11,17 @@ os.environ.setdefault("METAMON_CACHE_DIR", str(Path(__file__).parent / "models")
 # Allow MPS to fall back to CPU for ops it hasn't implemented yet instead of
 # crashing. Rare ops inside AMAGO (e.g. some indexing patterns) may hit this.
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+# Disable TorchDynamo / TorchInductor entirely. Reason: at batch=1 inference
+# torch.compile is a net loss, and the MPS Inductor backend tries to fuse
+# LayerNorm into a single Metal shader that hits the Metal compute kernel
+# buffer binding limit (31 buffers). The compile fails, suppress_errors
+# catches it and falls back to eager — which works, but spams the log with
+# a thousand lines of Metal shader source on every fallback. Setting the
+# env var before torch import makes torch.compile / @torch.compile
+# decorators become no-ops project-wide. Must be set BEFORE torch import.
+os.environ.setdefault("TORCHDYNAMO_DISABLE", "1")
 
 import torch
-
-torch._dynamo.config.suppress_errors = True
 
 
 def _pick_device() -> torch.device:
