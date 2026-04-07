@@ -8,7 +8,7 @@ use battle_engine::battle::{
 };
 use bot::{BattleAgent, RLAgent, RandomAgent};
 use clap::Parser;
-use raft::node::{RaftNode, StateMachine};
+use raft::node::{ProposeError, RaftNode, StateMachine};
 use raft::state::NodeRole;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -158,7 +158,9 @@ async fn main() {
     }
 
     let raft_addr: SocketAddr = format!("127.0.0.1:{}", args.raft_port).parse().unwrap();
-    let raft_node = RaftNode::start(args.id, raft_addr, peer_ids, peer_addrs, game_as_sm).await;
+    let raft_node = Arc::new(
+        RaftNode::start(args.id, raft_addr, peer_ids, peer_addrs, game_as_sm).await,
+    );
 
     let app_state = AppState {
         raft: raft_node.state.clone(),
@@ -177,8 +179,9 @@ async fn main() {
         }
     };
 
-    // Spawn bot simulation
-    let raft_for_bots = raft_node.state.clone();
+    // Spawn bot simulation. Only the Raft leader actually proposes actions;
+    // followers apply committed entries from the leader via the apply_loop.
+    let raft_for_bots = raft_node.clone();
     let bot_count = args.bots;
     let agent_for_bots = agent.clone();
     let game_for_bots = game.clone();
@@ -186,23 +189,78 @@ async fn main() {
         run_simulation(raft_for_bots, game_for_bots, bot_count, agent_for_bots).await;
     });
 
-    // Spawn cluster status broadcaster
+    // Spawn cluster status broadcaster. Builds a view of ALL nodes in the
+    // cluster (self + peers) so every node's UI shows the full Raft membership
+    // even if it's connected to a follower. Also emits Stats here so followers
+    // (which don't run run_simulation) still push live counters to the UI.
     let status_state = raft_node.state.clone();
     let status_tx = broadcast_tx.clone();
+    let status_game = game.clone();
     tokio::spawn(async move {
         loop {
             sleep(Duration::from_millis(200)).await;
-            let s = status_state.lock().await;
-            let status = SimUpdate::ClusterStatus {
-                nodes: vec![NodeStatus {
+
+            let nodes = {
+                let s = status_state.lock().await;
+                let self_role = format!("{:?}", s.role);
+                let self_node = NodeStatus {
                     id: s.id,
-                    role: format!("{:?}", s.role),
+                    role: self_role.clone(),
                     term: s.current_term,
                     log_length: s.last_log_index(),
                     commit_index: s.commit_index,
-                }],
+                };
+
+                // For each peer, infer the role from this node's perspective.
+                // If we think there's a leader, mark that peer as Leader. All
+                // other peers are Follower from our POV. Exact peer term/logs
+                // aren't gossiped in this implementation, so we show the
+                // leader's match_index as log_length (how far we've replicated
+                // to them) when we're the leader, or 0 otherwise.
+                let mut nodes = vec![self_node];
+                for peer in &s.peers {
+                    let role = if s.leader_id == Some(*peer) {
+                        "Leader".to_string()
+                    } else {
+                        "Follower".to_string()
+                    };
+                    let peer_log_len = if s.role == NodeRole::Leader {
+                        s.match_index.get(peer).copied().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    nodes.push(NodeStatus {
+                        id: *peer,
+                        role,
+                        term: s.current_term,
+                        log_length: peer_log_len,
+                        commit_index: 0,
+                    });
+                }
+                nodes.sort_by_key(|n| n.id);
+                nodes
             };
-            let _ = status_tx.send(status);
+
+            let _ = status_tx.send(SimUpdate::ClusterStatus { nodes });
+
+            // Stats from the state machine, so every node (leader or follower)
+            // keeps the UI counters alive.
+            let (completed, active, total_turns) = {
+                let g = status_game.lock().await;
+                let completed = g.battles.values().filter(|b| b.is_ended()).count();
+                let active = g.battles.values().filter(|b| b.is_awaiting_moves()).count();
+                let turns: u32 = g
+                    .battles
+                    .values()
+                    .map(|b| b.extract_state().turn)
+                    .sum();
+                (completed, active, turns)
+            };
+            let _ = status_tx.send(SimUpdate::Stats {
+                battles_completed: completed as u32,
+                battles_active: active as u32,
+                total_turns,
+            });
         }
     });
 
@@ -224,150 +282,164 @@ async fn main() {
 // === Simulation ===
 
 async fn run_simulation(
-    raft_state: Arc<Mutex<raft::state::RaftState>>,
+    raft_node: Arc<RaftNode>,
     game: Arc<Mutex<GameStateMachine>>,
     num_bots: u32,
     agent: Arc<dyn BattleAgent>,
 ) {
-    info!("Waiting for leader...");
-    loop {
-        sleep(Duration::from_millis(200)).await;
-        let s = raft_state.lock().await;
-        if s.role == NodeRole::Leader {
-            break;
-        }
-    }
-    info!("Leader detected. Starting simulation with {} bots.", num_bots);
-
     let num_battles = num_bots / 2;
-    let mut round = 0u64;
 
+    // Outer loop: whenever this node becomes leader, drive the simulation.
+    // On leader loss (propose returns NotLeader), fall back to this loop and
+    // wait until we are re-elected.
     loop {
-        round += 1;
-        let base_id = round * 100;
+        info!("Waiting for leadership on this node...");
+        loop {
+            sleep(Duration::from_millis(200)).await;
+            let s = raft_node.state.lock().await;
+            if s.role == NodeRole::Leader {
+                break;
+            }
+        }
+        info!("Leader detected. Starting simulation with {} bots.", num_bots);
 
-        // Create battles
-        for i in 0..num_battles as u64 {
-            let bid = base_id + i;
-            let p1 = bid * 2 - 1;
-            let p2 = bid * 2;
+        let mut round = 0u64;
 
-            propose_action(
-                &raft_state,
-                &GameAction::CreateBattle {
+        'leader: loop {
+            round += 1;
+            let base_id = round * 100;
+
+            // Create battles via real Raft propose — this replicates to followers
+            // and only returns once the entry is committed (or fails).
+            for i in 0..num_battles as u64 {
+                let bid = base_id + i;
+                let p1 = bid * 2 - 1;
+                let p2 = bid * 2;
+
+                let action = GameAction::CreateBattle {
                     battle_id: bid,
                     player1: p1,
                     player2: p2,
                     seed: bid + round * 1000,
-                },
-            )
-            .await;
-            sleep(Duration::from_millis(100)).await;
-        }
+                };
+                if !propose(&raft_node, &action).await {
+                    // Lost leadership — bail out and wait to be re-elected.
+                    break 'leader;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
 
-        info!("Round {} — {} battles created", round, num_battles);
+            info!("Round {} — {} battles created", round, num_battles);
 
-        // Run turns
-        loop {
-            sleep(Duration::from_millis(1500)).await;
+            // Run turns
+            loop {
+                sleep(Duration::from_millis(1500)).await;
 
-            let active_battles: Vec<(u64, BattleState)> = {
-                let g = game.lock().await;
-                g.battles
-                    .iter()
-                    .filter(|(_, b)| b.is_awaiting_moves())
-                    .map(|(&id, b)| (id, b.extract_state()))
-                    .collect()
-            };
+                let active_battles: Vec<(u64, BattleState)> = {
+                    let g = game.lock().await;
+                    g.battles
+                        .iter()
+                        .filter(|(_, b)| b.is_awaiting_moves())
+                        .map(|(&id, b)| (id, b.extract_state()))
+                        .collect()
+                };
 
-            if active_battles.is_empty() {
-                // All battles finished
-                let (completed, total_turns) = {
+                if active_battles.is_empty() {
+                    let (completed, total_turns) = {
+                        let g = game.lock().await;
+                        let completed = g.battles.values().filter(|b| b.is_ended()).count();
+                        let turns: u32 = g
+                            .battles
+                            .values()
+                            .map(|b| b.extract_state().turn)
+                            .sum();
+                        (completed, turns)
+                    };
+
+                    let _ = game.lock().await.broadcast.send(SimUpdate::Stats {
+                        battles_completed: completed as u32,
+                        battles_active: 0,
+                        total_turns,
+                    });
+
+                    info!(
+                        "Round {} complete. {} battles, {} total turns.",
+                        round, completed, total_turns
+                    );
+                    sleep(Duration::from_secs(5)).await;
+                    break; // Start new round
+                }
+
+                for (battle_id, state) in &active_battles {
+                    let p1_id = state.player1.as_ref().map(|p| p.id).unwrap_or(0);
+                    let p2_id = state.player2.as_ref().map(|p| p.id).unwrap_or(0);
+
+                    if let Some(action) = agent.choose_action(state, p1_id) {
+                        if !propose(
+                            &raft_node,
+                            &GameAction::SubmitMove {
+                                battle_id: *battle_id,
+                                player: p1_id,
+                                action,
+                            },
+                        )
+                        .await
+                        {
+                            break 'leader;
+                        }
+                    }
+
+                    if let Some(action) = agent.choose_action(state, p2_id) {
+                        if !propose(
+                            &raft_node,
+                            &GameAction::SubmitMove {
+                                battle_id: *battle_id,
+                                player: p2_id,
+                                action,
+                            },
+                        )
+                        .await
+                        {
+                            break 'leader;
+                        }
+                    }
+                }
+
+                // Broadcast stats
+                let (completed, active, total_turns) = {
                     let g = game.lock().await;
                     let completed = g.battles.values().filter(|b| b.is_ended()).count();
+                    let active = g.battles.values().filter(|b| b.is_awaiting_moves()).count();
                     let turns: u32 = g
                         .battles
                         .values()
                         .map(|b| b.extract_state().turn)
                         .sum();
-                    (completed, turns)
+                    (completed, active, turns)
                 };
-
                 let _ = game.lock().await.broadcast.send(SimUpdate::Stats {
                     battles_completed: completed as u32,
-                    battles_active: 0,
+                    battles_active: active as u32,
                     total_turns,
                 });
-
-                info!("Round {} complete. {} battles, {} total turns.", round, completed, total_turns);
-                sleep(Duration::from_secs(5)).await;
-                break; // Start new round
             }
-
-            for (battle_id, state) in &active_battles {
-                let p1_id = state.player1.as_ref().map(|p| p.id).unwrap_or(0);
-                let p2_id = state.player2.as_ref().map(|p| p.id).unwrap_or(0);
-
-                if let Some(action) = agent.choose_action(state, p1_id) {
-                    propose_action(
-                        &raft_state,
-                        &GameAction::SubmitMove {
-                            battle_id: *battle_id,
-                            player: p1_id,
-                            action,
-                        },
-                    )
-                    .await;
-                }
-
-                if let Some(action) = agent.choose_action(state, p2_id) {
-                    propose_action(
-                        &raft_state,
-                        &GameAction::SubmitMove {
-                            battle_id: *battle_id,
-                            player: p2_id,
-                            action,
-                        },
-                    )
-                    .await;
-                }
-            }
-
-            // Broadcast stats
-            let (completed, active, total_turns) = {
-                let g = game.lock().await;
-                let completed = g.battles.values().filter(|b| b.is_ended()).count();
-                let active = g.battles.values().filter(|b| b.is_awaiting_moves()).count();
-                let turns: u32 = g
-                    .battles
-                    .values()
-                    .map(|b| b.extract_state().turn)
-                    .sum();
-                (completed, active, turns)
-            };
-            let _ = game.lock().await.broadcast.send(SimUpdate::Stats {
-                battles_completed: completed as u32,
-                battles_active: active as u32,
-                total_turns,
-            });
         }
     }
 }
 
-async fn propose_action(raft_state: &Arc<Mutex<raft::state::RaftState>>, action: &GameAction) {
+/// Propose a GameAction through Raft. Returns true if the entry committed,
+/// false if this node is no longer the leader (caller should bail out).
+async fn propose(raft_node: &Arc<RaftNode>, action: &GameAction) -> bool {
     let command = serde_json::to_vec(action).unwrap();
-    let mut s = raft_state.lock().await;
-    if s.role != NodeRole::Leader {
-        return;
+    match raft_node.propose(command).await {
+        Ok(()) => true,
+        Err(ProposeError::NotLeader(_)) => false,
+        Err(ProposeError::Timeout) => {
+            warn!("Raft propose timed out");
+            // Keep going — might just be slow replication.
+            true
+        }
     }
-    let index = s.last_log_index() + 1;
-    let term = s.current_term;
-    s.log.push(raft::state::LogEntry {
-        term,
-        index,
-        command,
-    });
-    s.commit_index = index;
 }
 
 // === HTTP handlers ===
