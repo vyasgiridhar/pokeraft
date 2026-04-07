@@ -100,6 +100,7 @@ enum SimUpdate {
         state: BattleState,
     },
     ClusterStatus {
+        self_id: u64,
         nodes: Vec<NodeStatus>,
     },
     Stats {
@@ -200,7 +201,7 @@ async fn main() {
         loop {
             sleep(Duration::from_millis(200)).await;
 
-            let nodes = {
+            let (self_id, nodes) = {
                 let s = status_state.lock().await;
                 let self_role = format!("{:?}", s.role);
                 let self_node = NodeStatus {
@@ -210,6 +211,7 @@ async fn main() {
                     log_length: s.last_log_index(),
                     commit_index: s.commit_index,
                 };
+                let self_id = s.id;
 
                 // For each peer, infer the role from this node's perspective.
                 // If we think there's a leader, mark that peer as Leader. All
@@ -238,10 +240,10 @@ async fn main() {
                     });
                 }
                 nodes.sort_by_key(|n| n.id);
-                nodes
+                (self_id, nodes)
             };
 
-            let _ = status_tx.send(SimUpdate::ClusterStatus { nodes });
+            let _ = status_tx.send(SimUpdate::ClusterStatus { self_id, nodes });
 
             // Stats from the state machine, so every node (leader or follower)
             // keeps the UI counters alive.

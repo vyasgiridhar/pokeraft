@@ -458,6 +458,7 @@ body::after {
 const S = {
   battles: {},
   cluster: [],
+  selfId: null,
   connected: false,
   logCount: 0,
   heartbeats: [],
@@ -503,13 +504,18 @@ function onBattle(m) {
 function onCluster(m) {
   const prev = S.cluster.length;
   S.cluster = m.nodes || [];
+  S.selfId = m.self_id;
   if (S.cluster.length) {
-    // Header reflects the Raft leader, not an arbitrary node. That way the
-    // LOG number is always the truth-of-record index.
-    const leader = S.cluster.find(n => n.role === 'Leader') || S.cluster[0];
-    document.getElementById('h-role').textContent = leader.role;
+    // Header shows THIS node's own log length — the one whose HTTP server
+    // the browser is talking to. Followers only know their own log index
+    // (we don't gossip peer indices), so showing self is both truthful and
+    // useful for watching replication lag between tabs pointed at different
+    // ports. ROLE still tracks the cluster-level leader.
+    const self = S.cluster.find(n => n.id === S.selfId) || S.cluster[0];
+    const leader = S.cluster.find(n => n.role === 'Leader') || self;
+    document.getElementById('h-role').textContent = self.role;
     document.getElementById('h-term').textContent = leader.term;
-    document.getElementById('h-log').textContent = leader.log_length;
+    document.getElementById('h-log').textContent = self.log_length;
   }
   // Re-layout the canvas cluster view whenever membership changes or on first
   // cluster message (handles the standalone-→-multi transition and the
