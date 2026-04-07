@@ -4,8 +4,10 @@
 use pokemon_showdown::battle::TeamFormat;
 use pokemon_showdown::dex::Dex;
 use pokemon_showdown::team_generator;
-use pokemon_showdown::{Battle, BattleOptions, PlayerOptions, PRNGSeed, PRNG, ID};
+use pokemon_showdown::{Battle, BattleOptions, PlayerOptions, SideID, PRNGSeed, PRNG, ID};
 use serde::{Deserialize, Serialize};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use tracing::warn;
 
 pub type PlayerId = u64;
 
@@ -184,11 +186,46 @@ impl ShowdownBattle {
         if self.pending_p1.is_some() && self.pending_p2.is_some() {
             let p1_choice = self.pending_p1.take().unwrap();
             let p2_choice = self.pending_p2.take().unwrap();
-            self.inner.make_choices(&[&p1_choice, &p2_choice]);
+            let battle_id = self.id;
 
-            // Handle forced switches after faints — auto-choose
-            while !self.inner.ended && self.needs_forced_switch() {
-                self.inner.make_choices(&["default", "default"]);
+            // Wrap in catch_unwind so one bad battle cannot kill the whole sim task.
+            // AssertUnwindSafe is needed because Battle holds Rc<RefCell>, which is
+            // not UnwindSafe by default — safe here because we abandon the battle on
+            // panic rather than continuing to use it.
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                // Use Battle::choose() instead of make_choices(). choose() returns
+                // false on invalid input (illegal move, fainted switch target, etc.)
+                // instead of panicking at commit time. It also auto-commits iff
+                // both sides have registered valid choices.
+                let ok1 = self.inner.choose(SideID::P1, &p1_choice);
+                let ok2 = self.inner.choose(SideID::P2, &p2_choice);
+
+                // If either side failed to register a valid choice, force the turn
+                // to complete by auto-picking. make_choices(&[]) calls auto_choose
+                // on any side whose choice isn't done, then commits. Sides that
+                // already have a valid choice are skipped.
+                if !ok1 || !ok2 {
+                    self.inner.make_choices(&[]);
+                }
+
+                // Handle forced switches after faints. auto_choose picks the first
+                // alive non-active mon. Bounded loop to prevent infinite recursion
+                // in pathological cases.
+                let mut guard = 0;
+                while !self.inner.ended && self.needs_forced_switch() && guard < 10 {
+                    self.inner.make_choices(&[]);
+                    guard += 1;
+                }
+            }));
+
+            if result.is_err() {
+                warn!(
+                    battle_id,
+                    "showdown engine panicked during turn; marking battle ended"
+                );
+                self.inner.ended = true;
+                self.pending_p1 = None;
+                self.pending_p2 = None;
             }
         }
     }
