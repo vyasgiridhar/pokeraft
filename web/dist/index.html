@@ -501,12 +501,20 @@ function onBattle(m) {
 }
 
 function onCluster(m) {
+  const prev = S.cluster.length;
   S.cluster = m.nodes || [];
   if (S.cluster.length) {
     const n = S.cluster[0];
     document.getElementById('h-role').textContent = n.role;
     document.getElementById('h-term').textContent = n.term;
     document.getElementById('h-log').textContent = n.log_length;
+  }
+  // Re-layout the canvas cluster view whenever membership changes or on first
+  // cluster message (handles the standalone-→-multi transition and the
+  // cold-start case where the draw loop ran before any ws data arrived).
+  if (S.cluster.length !== prev) {
+    layoutNodes();
+    layoutClients();
   }
 }
 
@@ -581,12 +589,12 @@ function renderCards() {
     if (b.player1) {
       const a = b.player1.team[b.player1.active];
       h1 = a.current_hp; m1 = a.max_hp;
-      p1 = 'P' + b.player1.id;
+      p1 = prettifySpecies(a.species || a.name);
     }
     if (b.player2) {
       const a = b.player2.team[b.player2.active];
       h2 = a.current_hp; m2 = a.max_hp;
-      p2 = 'P' + b.player2.id;
+      p2 = prettifySpecies(a.species || a.name);
     }
 
     const pct1 = Math.max(0, h1/m1*100);
@@ -612,6 +620,21 @@ function renderCards() {
 
 function hpc(p) { return p > 50 ? 'g' : p > 20 ? 'y' : 'r'; }
 
+// "tornadustherian" → "Tornadus-Therian". Mirrors the Rust prettify() helper.
+const FORM_SUFFIXES = ['therian','incarnate','megax','megay','mega','gmax','alola','galar','hisui','paldea','origin','zen','crowned','eternamax'];
+function prettifySpecies(raw) {
+  if (!raw) return '—';
+  const s = String(raw).toLowerCase().replace(/[^a-z0-9]/g, '');
+  for (const suf of FORM_SUFFIXES) {
+    if (s.length > suf.length && s.endsWith(suf)) {
+      const base = s.slice(0, s.length - suf.length);
+      return cap(base) + '-' + cap(suf);
+    }
+  }
+  return cap(s);
+}
+function cap(s) { return s ? s[0].toUpperCase() + s.slice(1) : s; }
+
 // ── Canvas: Cluster ──
 const cv = document.getElementById('cv');
 const cx = cv.getContext('2d');
@@ -629,26 +652,62 @@ function resize() {
 resize();
 addEventListener('resize', resize);
 
-const NODES = [
-  { id: 1, label: 'N1', x: 0.5, y: 0.24, role: 'Leader' },
-  { id: 2, label: 'N2', x: 0.24, y: 0.68, role: 'Follower' },
-  { id: 3, label: 'N3', x: 0.76, y: 0.68, role: 'Follower' },
-];
-
-const CLIENTS = [];
-for (let i = 0; i < 30; i++) {
-  const nodeIdx = i % 3;
-  const node = NODES[nodeIdx];
-  const localIdx = Math.floor(i / 3);
-  const angle = (localIdx / 10) * Math.PI * 2 + nodeIdx * 0.4;
-  const dist = 0.08 + Math.random() * 0.03;
-  CLIENTS.push({
-    x: node.x + Math.cos(angle) * dist,
-    y: node.y + Math.sin(angle) * dist * (H/W || 0.7),
-    nodeIdx,
-    phase: Math.random() * Math.PI * 2,
-  });
+// Node positions are computed from the live cluster state. In standalone
+// mode (1 node) we show it centered; otherwise we distribute around a circle
+// with the leader placed at the top.
+let NODES = [];
+function layoutNodes() {
+  const src = S.cluster && S.cluster.length ? S.cluster : [{ id: 1, role: 'Leader' }];
+  const n = src.length;
+  if (n === 1) {
+    NODES = [{ id: src[0].id, label: 'N' + src[0].id, x: 0.5, y: 0.5, role: src[0].role }];
+  } else if (n === 2) {
+    NODES = src.map((s, i) => ({
+      id: s.id,
+      label: 'N' + s.id,
+      x: i === 0 ? 0.35 : 0.65,
+      y: 0.5,
+      role: s.role,
+    }));
+  } else {
+    // Leader at the top, followers distributed on a lower arc
+    NODES = src.map((s, i) => {
+      if (i === 0) return { id: s.id, label: 'N' + s.id, x: 0.5, y: 0.3, role: s.role };
+      const t = (i - 1) / Math.max(n - 2, 1);
+      return {
+        id: s.id,
+        label: 'N' + s.id,
+        x: 0.25 + t * 0.5,
+        y: 0.72,
+        role: s.role,
+      };
+    });
+  }
 }
+layoutNodes();
+
+// Client dots orbit each node — counts scale with the bot count so standalone
+// doesn't look empty.
+let CLIENTS = [];
+function layoutClients() {
+  CLIENTS = [];
+  const perNode = 10;
+  const total = NODES.length * perNode;
+  for (let i = 0; i < total; i++) {
+    const nodeIdx = i % NODES.length;
+    const node = NODES[nodeIdx];
+    const localIdx = Math.floor(i / NODES.length);
+    const angle = (localIdx / perNode) * Math.PI * 2 + nodeIdx * 0.4;
+    const dist = 0.08 + Math.random() * 0.03;
+    CLIENTS.push({
+      x: node.x + Math.cos(angle) * dist,
+      y: node.y + Math.sin(angle) * dist * (H / W || 0.7),
+      nodeIdx,
+      phase: Math.random() * Math.PI * 2,
+    });
+  }
+}
+layoutClients();
 
 setInterval(() => {
   const leader = NODES.find(n => n.role === 'Leader');
@@ -671,7 +730,7 @@ function draw() {
   cx.clearRect(0, 0, W, H);
   frame++;
 
-  if (S.cluster.length) NODES[0].role = S.cluster[0].role;
+  // NODES is populated from S.cluster via layoutNodes() in onCluster().
   const leader = NODES.find(n => n.role === 'Leader') || NODES[0];
 
   // Heartbeat ripples

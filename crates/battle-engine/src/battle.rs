@@ -363,8 +363,22 @@ fn extract_player(battle: &Battle, side_idx: usize, player_id: PlayerId) -> Play
 }
 
 /// Convert Showdown protocol lines into human-readable battle log.
+///
+/// pokemon-showdown-rs emits two flavours of position token:
+/// - "p1a: Pikachu" (full form, used by switch/drag/most -* messages)
+/// - bare "1a" or "p1a" (bug in use_move_inner.rs, used for |move| lines)
+///
+/// To render the bare form we track the active Pokemon for each side as we
+/// walk the log and substitute the tracked name when we see a bare token.
 fn parse_showdown_log(raw: &[String]) -> Vec<String> {
     let mut out = Vec::new();
+    let mut p1_active: Option<String> = None;
+    let mut p2_active: Option<String> = None;
+    // Tracks which output line was last produced by a move/switch event.
+    // We only annotate damage onto the most recent such line, and only once,
+    // so multi-hit moves and residual damage don't stack "(123 damage)" chains.
+    let mut damage_anchor: Option<usize> = None;
+
     for line in raw {
         if line.is_empty() || line == "|" {
             continue;
@@ -373,24 +387,38 @@ fn parse_showdown_log(raw: &[String]) -> Vec<String> {
         if parts.len() < 2 {
             continue;
         }
-        // parts[0] is empty (line starts with |), parts[1] is the command
-        let cmd = if parts.len() > 1 { parts[1] } else { continue };
+        let cmd = parts[1];
+
+        // Resolve a position token (either "p1a: Name" or bare "1a"/"p1a")
+        // into a display name, falling back to the tracked active pokemon.
+        let resolve = |token: &str,
+                       p1: &Option<String>,
+                       p2: &Option<String>| -> String {
+            if let Some((_, name)) = token.split_once(": ") {
+                return name.trim().to_string();
+            }
+            let pos = token.trim_start_matches('p');
+            if pos.starts_with('1') {
+                return p1.clone().unwrap_or_else(|| "Pokemon 1".to_string());
+            }
+            if pos.starts_with('2') {
+                return p2.clone().unwrap_or_else(|| "Pokemon 2".to_string());
+            }
+            token.trim().to_string()
+        };
 
         match cmd {
             "move" => {
-                // |move|p1a: Pikachu|Thunderbolt|p2a: Squirtle
                 if parts.len() >= 4 {
-                    let user = strip_side(parts[2]);
+                    let user = resolve(parts[2], &p1_active, &p2_active);
                     let move_name = parts[3];
                     out.push(format!("{} used {}!", user, move_name));
+                    damage_anchor = Some(out.len() - 1);
                 }
             }
             "-supereffective" => {
-                if parts.len() >= 3 {
-                    let target = strip_side(parts[2]);
-                    if let Some(last) = out.last_mut() {
-                        *last = format!("{} It's super effective!", last);
-                    }
+                if let Some(last) = out.last_mut() {
+                    *last = format!("{} It's super effective!", last);
                 }
             }
             "-resisted" => {
@@ -404,33 +432,47 @@ fn parse_showdown_log(raw: &[String]) -> Vec<String> {
                 }
             }
             "-damage" => {
-                // |-damage|p2a: Squirtle|75/100
+                // Append damage annotation once per move/anchor, so multi-hit
+                // or recoil damage doesn't double up on the same line.
                 if parts.len() >= 4 {
-                    let target = strip_side(parts[2]);
                     let hp_str = parts[3].split('|').next().unwrap_or(parts[3]);
-                    // Parse "75/100" or "0 fnt"
-                    if hp_str.contains("fnt") {
-                        // Faint is handled by |faint|
-                    } else if let Some((cur, max)) = hp_str.trim().split_once('/') {
-                        let cur: i32 = cur.trim().parse().unwrap_or(0);
-                        let max: i32 = max.trim().split(' ').next().unwrap_or("1").parse().unwrap_or(1);
-                        let prev_hp = max; // approximate
-                        let dmg = prev_hp.saturating_sub(cur);
-                        if let Some(last) = out.last_mut() {
-                            *last = format!("{} ({} damage)", last, dmg);
+                    if !hp_str.contains("fnt") {
+                        if let Some((cur, max)) = hp_str.trim().split_once('/') {
+                            let cur: i32 = cur.trim().parse().unwrap_or(0);
+                            let max: i32 = max
+                                .trim()
+                                .split(' ')
+                                .next()
+                                .unwrap_or("1")
+                                .parse()
+                                .unwrap_or(1);
+                            if let Some(anchor_idx) = damage_anchor {
+                                if anchor_idx < out.len() {
+                                    // Show remaining HP as a percentage instead
+                                    // of a dodgy subtraction — accurate and compact.
+                                    let pct = if max > 0 {
+                                        (cur * 100) / max
+                                    } else {
+                                        0
+                                    };
+                                    out[anchor_idx] =
+                                        format!("{} → {}% HP", out[anchor_idx], pct);
+                                    damage_anchor = None;
+                                }
+                            }
                         }
                     }
                 }
             }
             "-heal" => {
                 if parts.len() >= 3 {
-                    let target = strip_side(parts[2]);
+                    let target = resolve(parts[2], &p1_active, &p2_active);
                     out.push(format!("{} recovered HP!", target));
                 }
             }
             "faint" => {
                 if parts.len() >= 3 {
-                    let mon = strip_side(parts[2]);
+                    let mon = resolve(parts[2], &p1_active, &p2_active);
                     out.push(format!("{} fainted!", mon));
                 }
             }
@@ -438,14 +480,24 @@ fn parse_showdown_log(raw: &[String]) -> Vec<String> {
                 // |switch|p1a: Charizard|Charizard, M|100/100
                 if parts.len() >= 4 {
                     let side_name = parts[2].split(':').next().unwrap_or("");
-                    let player = if side_name.starts_with("p1") { "Player 1" } else { "Player 2" };
-                    let species = parts[3].split(',').next().unwrap_or(parts[3]);
-                    out.push(format!("{} sent out {}!", player, species));
+                    let player = if side_name.starts_with("p1") {
+                        "Player 1"
+                    } else {
+                        "Player 2"
+                    };
+                    let species = parts[3].split(',').next().unwrap_or(parts[3]).trim();
+                    let pretty = prettify(species);
+                    // Track the new active so subsequent bare-token moves render.
+                    if side_name.starts_with("p1") {
+                        p1_active = Some(pretty.clone());
+                    } else if side_name.starts_with("p2") {
+                        p2_active = Some(pretty.clone());
+                    }
+                    out.push(format!("{} sent out {}!", player, pretty));
+                    damage_anchor = Some(out.len() - 1);
                 }
             }
-            "turn" => {
-                // Ignore — turn info is in BattleState.turn
-            }
+            "turn" => {}
             "win" => {
                 if parts.len() >= 3 {
                     out.push(format!("{} wins!", parts[2]));
@@ -463,7 +515,7 @@ fn parse_showdown_log(raw: &[String]) -> Vec<String> {
             }
             "-status" => {
                 if parts.len() >= 4 {
-                    let mon = strip_side(parts[2]);
+                    let mon = resolve(parts[2], &p1_active, &p2_active);
                     let status = parts[3].trim();
                     let status_name = match status {
                         "brn" => "burned",
@@ -486,43 +538,65 @@ fn parse_showdown_log(raw: &[String]) -> Vec<String> {
                 }
             }
             "-boost" => {
+                // Showdown emits amount=0 when a stat is already capped.
+                // Show "won't go any higher" instead of "rose by 0".
                 if parts.len() >= 5 {
-                    let mon = strip_side(parts[2]);
+                    let mon = resolve(parts[2], &p1_active, &p2_active);
                     let stat = parts[3].trim();
                     let amount = parts[4].trim();
-                    out.push(format!("{}'s {} rose by {}!", mon, stat, amount));
+                    if amount == "0" {
+                        out.push(format!("{}'s {} won't go any higher!", mon, stat));
+                    } else {
+                        out.push(format!("{}'s {} rose by {}!", mon, stat, amount));
+                    }
                 }
             }
             "-unboost" => {
                 if parts.len() >= 5 {
-                    let mon = strip_side(parts[2]);
+                    let mon = resolve(parts[2], &p1_active, &p2_active);
                     let stat = parts[3].trim();
                     let amount = parts[4].trim();
-                    out.push(format!("{}'s {} fell by {}!", mon, stat, amount));
+                    if amount == "0" {
+                        out.push(format!("{}'s {} won't go any lower!", mon, stat));
+                    } else {
+                        out.push(format!("{}'s {} fell by {}!", mon, stat, amount));
+                    }
                 }
             }
-            "-activate" | "-start" | "-end" | "-sidestart" | "-sideend" => {
-                // Skip verbose effect messages for now
-            }
-            "t:" | "upkeep" | "" | "player" | "teamsize" | "gametype"
-            | "gen" | "tier" | "rule" | "clearpoke" | "poke" | "teampreview"
-            | "start" | "-clearallboost" | "-clearboost" | "c" | "j" | "l"
-            | "raw" | "debug" | "-hint" | "-message" | "-fieldstart" | "-fieldend" => {
-                // Skip meta/protocol lines
-            }
-            _ => {
-                // Unknown protocol line — skip silently
-            }
+            "-activate" | "-start" | "-end" | "-sidestart" | "-sideend" => {}
+            "t:" | "upkeep" | "" | "player" | "teamsize" | "gametype" | "gen" | "tier"
+            | "rule" | "clearpoke" | "poke" | "teampreview" | "start" | "-clearallboost"
+            | "-clearboost" | "c" | "j" | "l" | "raw" | "debug" | "-hint" | "-message"
+            | "-fieldstart" | "-fieldend" => {}
+            _ => {}
         }
     }
     out
 }
 
-fn strip_side(s: &str) -> &str {
-    // "p1a: Pikachu" → "Pikachu", "p2a" → "p2a" (fallback)
-    if let Some((_side, name)) = s.split_once(": ") {
-        name.trim()
-    } else {
-        s.trim()
+/// Turn Showdown's lowercase species id ("tornadustherian") into a friendlier
+/// "Tornadus-Therian" style display name by capitalising word breaks. Crude
+/// heuristic, but good enough for a battle log.
+fn prettify(species: &str) -> String {
+    let lower = species.trim().to_lowercase();
+    // Known form suffixes we want to split on.
+    const SUFFIXES: &[&str] = &[
+        "therian", "incarnate", "mega", "megax", "megay", "gmax", "alola",
+        "galar", "hisui", "paldea", "origin", "zen", "crowned", "eternamax",
+    ];
+    for suf in SUFFIXES {
+        if lower.len() > suf.len() && lower.ends_with(suf) {
+            let base = &lower[..lower.len() - suf.len()];
+            return format!("{}-{}", capitalize(base), capitalize(suf));
+        }
+    }
+    capitalize(&lower)
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(first) => first.to_uppercase().chain(c).collect(),
+        None => String::new(),
     }
 }
