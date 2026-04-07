@@ -14,7 +14,10 @@ from pathlib import Path
 os.environ.setdefault("METAMON_CACHE_DIR", str(Path(__file__).parent / "models"))
 
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+
+import metrics as metrics_mod
 
 ROOT = Path(__file__).parent.parent
 
@@ -43,6 +46,16 @@ def get_bridge():
 
 app = FastAPI(title="PokeRaft Inference")
 
+# The UI lives on one of the Rust node HTTP ports (8001/8002/8003) and fetches
+# /metrics directly from this server. Permissive CORS is fine — we only ever
+# bind to 127.0.0.1 anyway.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["*"],
+)
+
 
 class PredictRequest(BaseModel):
     battle_state: dict
@@ -59,8 +72,13 @@ class PredictResponse(BaseModel):
 
 @app.on_event("startup")
 async def startup():
+    # Kick off GPU metrics collectors first so they have a reading by the time
+    # the browser polls /metrics.
+    metrics_mod.start()
     get_bridge()
     get_model()
+    snap = metrics_mod.snapshot()
+    print(f"Metrics: device={snap['device']} powermetrics={'yes' if snap['powermetrics_available'] else 'no (run sudo -v for GPU clock/power)'}")
     print("\n=== Inference server ready on :8020 ===")
 
 
@@ -71,6 +89,11 @@ async def health():
         "model_loaded": model_instance is not None,
         "battles": len(model_instance.hidden_states) if model_instance else 0,
     }
+
+
+@app.get("/metrics")
+async def metrics():
+    return metrics_mod.snapshot()
 
 
 @app.post("/predict", response_model=PredictResponse)

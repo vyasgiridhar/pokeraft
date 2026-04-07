@@ -42,8 +42,17 @@ PEERS_3="1=127.0.0.1:9001,2=127.0.0.1:9002"
 if [ "$AGENT" = "rl" ]; then
     echo -e "${CYAN}=== PokeRaft + Kakuna (142M) — 3-node cluster ===${NC}"
 
+    # Cache sudo credentials so the metrics collector can spawn powermetrics
+    # for GPU clock/power readings. If the user cancels, we still run — the
+    # metrics thread silently skips the powermetrics subprocess and we lose
+    # only the GPU clock/power fields (mps memory still works without sudo).
+    echo -e "${DIM}powermetrics needs sudo for GPU clock/power metrics${NC}"
+    sudo -v 2>/dev/null || echo -e "${DIM}(skipped — will run without GPU clock/power metrics)${NC}"
+
     (cd training && source .venv/bin/activate && \
-     METAMON_CACHE_DIR="$(pwd)/models" python inference_server.py) &
+     METAMON_CACHE_DIR="$(pwd)/models" \
+     PYTORCH_ENABLE_MPS_FALLBACK=1 \
+     python inference_server.py) &
     PIDS+=($!)
 
     echo "Waiting for inference server..."
@@ -92,5 +101,6 @@ for id in 1 2 3; do
     PIDS+=($!)
 done
 
-# Wait for any of them to exit.
-wait -n
+# Block until the user kills the script (the trap handles the rest).
+# macOS default bash (3.2) has no `wait -n`, so we just wait on all.
+wait

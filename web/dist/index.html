@@ -127,6 +127,26 @@ body::after {
 }
 .hstat-val.leader { color: var(--leader); font-weight: 600; }
 
+/* GPU telemetry block — separated from the raft stats by a subtle divider
+   so you can tell at a glance which side of the stack a metric comes from. */
+.hstat-gpu {
+  display: none;
+}
+.hstat-gpu.on {
+  display: flex;
+}
+.hstat-gpu.on:first-of-type {
+  padding-left: 18px;
+  margin-left: 6px;
+  border-left: 1px dashed var(--border);
+}
+.hstat-gpu .hstat-val {
+  color: var(--follower);
+}
+.hstat-gpu.hot .hstat-val {
+  color: var(--dmg);
+}
+
 .conn-indicator {
   display: flex;
   align-items: center;
@@ -432,6 +452,26 @@ body::after {
         <span class="hstat-label">Turns</span>
         <span class="hstat-val" id="h-turns">0</span>
       </div>
+      <div class="hstat hstat-gpu" id="h-gpu-group">
+        <span class="hstat-label">Device</span>
+        <span class="hstat-val" id="h-device">—</span>
+      </div>
+      <div class="hstat hstat-gpu" id="h-freq-group">
+        <span class="hstat-label">GPU</span>
+        <span class="hstat-val" id="h-freq">—</span>
+      </div>
+      <div class="hstat hstat-gpu" id="h-power-group">
+        <span class="hstat-label">Power</span>
+        <span class="hstat-val" id="h-power">—</span>
+      </div>
+      <div class="hstat hstat-gpu" id="h-util-group">
+        <span class="hstat-label">Util</span>
+        <span class="hstat-val" id="h-util">—</span>
+      </div>
+      <div class="hstat hstat-gpu" id="h-mem-group">
+        <span class="hstat-label">Mem</span>
+        <span class="hstat-val" id="h-mem">—</span>
+      </div>
     </div>
   </div>
 
@@ -531,6 +571,58 @@ function onStats(m) {
   document.getElementById('h-done').textContent = m.battles_completed;
   document.getElementById('h-turns').textContent = m.total_turns;
 }
+
+// ── GPU metrics (Python inference side) ──
+// The UI talks to the Rust node on its own HTTP port, but for GPU telemetry
+// we go directly to the inference server on :8020. That server enables CORS
+// for any origin so the fetch works from whichever node port this tab is on.
+// Silently degrades when inference is offline (random agent mode).
+const INFERENCE_URL = 'http://127.0.0.1:8020';
+
+function setGpuStat(id, value, show) {
+  const el = document.getElementById(id + '-group');
+  if (!el) return;
+  if (show && value != null) {
+    el.classList.add('on');
+    document.getElementById(id).textContent = value;
+  } else {
+    el.classList.remove('on');
+  }
+}
+
+async function pollGpuMetrics() {
+  try {
+    const r = await fetch(INFERENCE_URL + '/metrics', { cache: 'no-store' });
+    if (!r.ok) return;
+    const m = await r.json();
+
+    setGpuStat('h-device', m.device ? m.device.toUpperCase() : null, true);
+
+    // Powermetrics-only fields: GPU clock, GPU power, GPU active residency.
+    // These are None when sudo wasn't cached when the inference server started.
+    setGpuStat('h-freq', m.gpu_freq_mhz != null ? m.gpu_freq_mhz + ' MHz' : null, m.powermetrics_available);
+    setGpuStat('h-power', m.gpu_power_mw != null ? m.gpu_power_mw + ' mW' : null, m.powermetrics_available);
+    setGpuStat('h-util', m.gpu_active_pct != null ? m.gpu_active_pct.toFixed(0) + '%' : null, m.powermetrics_available);
+
+    // MPS allocator memory. Always available when device is mps.
+    const memVal = m.mps_current_mb != null ? m.mps_current_mb.toFixed(0) + ' MB' : null;
+    setGpuStat('h-mem', memVal, m.device === 'mps');
+
+    // Visually flag heavy GPU power draw (> 3W) to make spikes obvious.
+    const powerGroup = document.getElementById('h-power-group');
+    if (powerGroup) {
+      powerGroup.classList.toggle('hot', (m.gpu_power_mw || 0) > 3000);
+    }
+  } catch (e) {
+    // Inference server is down — hide the whole GPU block until it comes back.
+    for (const id of ['h-device', 'h-freq', 'h-power', 'h-util', 'h-mem']) {
+      const el = document.getElementById(id + '-group');
+      if (el) el.classList.remove('on');
+    }
+  }
+}
+setInterval(pollGpuMetrics, 1000);
+pollGpuMetrics();
 
 // ── Feed ──
 function addLog(bid, txt) {
