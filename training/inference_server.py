@@ -61,7 +61,7 @@ class PredictResponse(BaseModel):
 async def startup():
     get_bridge()
     get_model()
-    print("\n=== Inference server ready on :8002 ===")
+    print("\n=== Inference server ready on :8020 ===")
 
 
 @app.get("/health")
@@ -116,4 +116,4 @@ async def clear_trajectories(battle_id: int = -1):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8002, log_level="info")
+    uvicorn.run(app, host="127.0.0.1", port=8020, log_level="info")

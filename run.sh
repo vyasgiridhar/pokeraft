@@ -1,4 +1,13 @@
 #!/bin/bash
+# Launch a real 3-node PokeRaft cluster. All three nodes share one inference
+# server; only the elected leader proposes actions, followers apply committed
+# entries via Raft replication.
+#
+# Ports:
+#   inference   :8020
+#   node 1      http :8001  raft :9001  (this is where the UI goes)
+#   node 2      http :8002  raft :9002
+#   node 3      http :8003  raft :9003
 set -e
 cd "$(dirname "$0")"
 
@@ -6,33 +15,82 @@ AGENT="${1:-random}"
 
 GREEN='\033[0;32m'
 CYAN='\033[0;36m'
+DIM='\033[2m'
 NC='\033[0m'
 
-if [ "$AGENT" = "rl" ]; then
-    echo -e "${CYAN}=== PokeRaft + Kakuna (142M) ===${NC}"
+PIDS=()
+cleanup() {
+    echo
+    echo "Shutting down..."
+    for pid in "${PIDS[@]}"; do
+        kill "$pid" 2>/dev/null || true
+    done
+    wait 2>/dev/null || true
+    echo "Done."
+}
+trap cleanup EXIT INT TERM
 
-    # Start inference server (Python 3.10 venv)
+# Build once up-front so all three nodes come up together.
+echo -e "${CYAN}=== Building ===${NC}"
+cargo build -p node --quiet
+
+INFERENCE_URL="http://127.0.0.1:8020"
+PEERS_1="2=127.0.0.1:9002,3=127.0.0.1:9003"
+PEERS_2="1=127.0.0.1:9001,3=127.0.0.1:9003"
+PEERS_3="1=127.0.0.1:9001,2=127.0.0.1:9002"
+
+if [ "$AGENT" = "rl" ]; then
+    echo -e "${CYAN}=== PokeRaft + Kakuna (142M) — 3-node cluster ===${NC}"
+
     (cd training && source .venv/bin/activate && \
      METAMON_CACHE_DIR="$(pwd)/models" python inference_server.py) &
-    INFERENCE_PID=$!
-    trap "kill $INFERENCE_PID 2>/dev/null; echo 'Inference server stopped.'" EXIT
+    PIDS+=($!)
 
     echo "Waiting for inference server..."
     for i in $(seq 1 120); do
-        if curl -s "http://127.0.0.1:8002/health" > /dev/null 2>&1; then
+        if curl -s "${INFERENCE_URL}/health" > /dev/null 2>&1; then
             echo -e "${GREEN}Kakuna ready!${NC}"
             break
         fi
-        if ! kill -0 $INFERENCE_PID 2>/dev/null; then
+        if ! kill -0 "${PIDS[0]}" 2>/dev/null; then
             echo "Inference server died."
             exit 1
         fi
         sleep 1
     done
 
-    echo -e "${CYAN}=== Starting Raft node ===${NC}"
-    cargo run -p node -- --standalone --bots 30 --agent rl --inference-url "http://127.0.0.1:8002"
+    AGENT_FLAG="--agent rl --inference-url ${INFERENCE_URL}"
 else
-    echo -e "${CYAN}=== PokeRaft (random agent) ===${NC}"
-    cargo run -p node -- --standalone --bots 30
+    echo -e "${CYAN}=== PokeRaft — 3-node cluster (random agent) ===${NC}"
+    AGENT_FLAG=""
 fi
+
+echo -e "${CYAN}=== Starting Raft cluster ===${NC}"
+echo -e "${DIM}node 1 → http://127.0.0.1:8001${NC}"
+echo -e "${DIM}node 2 → http://127.0.0.1:8002${NC}"
+echo -e "${DIM}node 3 → http://127.0.0.1:8003${NC}"
+
+# Launch all three nodes. Each gets the full bot count — only the leader
+# actually drives the sim, the others wait in run_simulation's leader check.
+for id in 1 2 3; do
+    case $id in
+        1) peers=$PEERS_1 ;;
+        2) peers=$PEERS_2 ;;
+        3) peers=$PEERS_3 ;;
+    esac
+    raft_port=$((9000 + id))
+    http_port=$((8000 + id))
+    prefix="[n${id}]"
+    cargo run -p node --quiet -- \
+        --id $id \
+        --raft-port $raft_port \
+        --http-port $http_port \
+        --peers "$peers" \
+        --bots 30 \
+        $AGENT_FLAG \
+        2>&1 | sed "s/^/${prefix} /" &
+    PIDS+=($!)
+done
+
+# Wait for any of them to exit.
+wait -n

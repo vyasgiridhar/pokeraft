@@ -504,10 +504,12 @@ function onCluster(m) {
   const prev = S.cluster.length;
   S.cluster = m.nodes || [];
   if (S.cluster.length) {
-    const n = S.cluster[0];
-    document.getElementById('h-role').textContent = n.role;
-    document.getElementById('h-term').textContent = n.term;
-    document.getElementById('h-log').textContent = n.log_length;
+    // Header reflects the Raft leader, not an arbitrary node. That way the
+    // LOG number is always the truth-of-record index.
+    const leader = S.cluster.find(n => n.role === 'Leader') || S.cluster[0];
+    document.getElementById('h-role').textContent = leader.role;
+    document.getElementById('h-term').textContent = leader.term;
+    document.getElementById('h-log').textContent = leader.log_length;
   }
   // Re-layout the canvas cluster view whenever membership changes or on first
   // cluster message (handles the standalone-→-multi transition and the
