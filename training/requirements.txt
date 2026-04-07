@@ -1,0 +1,23 @@
+# Core ML
+torch>=2.0
+numpy
+einops
+gin-config
+huggingface_hub
+tqdm
+termcolor
+lz4
+datasets
+ratarmountcore
+
+# Metamon ecosystem (pinned versions matter)
+amago @ git+https://github.com/UT-Austin-RPL/amago.git@v3.1
+poke-env @ git+https://github.com/UT-Austin-RPL/poke-env.git
+metamon @ git+https://github.com/UT-Austin-RPL/metamon.git
+
+# Inference server
+fastapi
+uvicorn[standard]
+
+# CoreML export (Phase 2)
+# coremltools>=7.0
